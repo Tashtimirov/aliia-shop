@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createBot } from '../src/bot.ts';
 import { DEFAULT_ALLOWED_LINKS, DEFAULT_ALLOWED_USERNAMES, type Config } from '../src/config.ts';
 import { extractUrls, findPhone, isAllowedUrl } from '../src/filters.ts';
+import { MemoryStore } from '../src/store.ts';
 
 // ---------- Фильтры ----------
 
@@ -51,12 +52,9 @@ const user = (id: number, extra: any = {}) => ({ id, is_bot: false, first_name: 
 
 function setup() {
   let clock = 1_700_000_000_000;
-  const timers: { at: number; fn: () => void; cancelled: boolean }[] = [];
   const logs: unknown[][] = [];
-  const { bot, pending } = createBot({
-    config, now: () => clock, log: (...a) => logs.push(a),
-    schedule: (fn, ms) => { const t = { at: clock + ms, fn, cancelled: false }; timers.push(t); return () => { t.cancelled = true; }; },
-  }, {
+  const store = new MemoryStore();
+  const { bot, runJobs } = createBot({ config, store, now: () => clock, log: (...a) => logs.push(a) }, {
     botInfo: { id: BOT_ID, is_bot: true, first_name: 'Guard', username: 'Alliabuyer_bot', can_join_groups: true,
       can_read_all_group_messages: true, supports_inline_queries: false, can_connect_to_business: false,
       has_main_web_app: false } as any,
@@ -85,12 +83,12 @@ function setup() {
       message: { message_id: 1, date: 0, chat: { id: GROUP, type: 'supergroup', title: 'Алия' } } } } as any);
   const tick = async (ms: number) => {
     clock += ms;
-    for (const t of timers) if (!t.cancelled && t.at <= clock) { t.cancelled = true; t.fn(); }
-    await new Promise(r => setImmediate(r));
+    await runJobs();
   };
   const did = (method: string, pred: (p: any) => boolean = () => true) => calls.some(c => c.method === method && pred(c.payload));
   const lastText = () => calls.filter(c => c.method === 'sendMessage').at(-1)?.payload.text as string;
   const clear = () => { calls.length = 0; };
+  const pending = (userId: number) => store.get(`pending:${GROUP}:${userId}`, clock);
   return { bot, pending, calls, msg, join, cb, tick, did, lastText, clear, logs };
 }
 
@@ -187,10 +185,10 @@ test('капча: правильный ответ открывает досту�
   const answer = captcha.text.match(/нажмите на (\S+)/)[1];
   // Чужой не может нажать за новичка
   await t.cb(SPAMMER, `cap:${CLIENT}:${answer}`);
-  assert.equal(t.pending.size, 1);
+  assert.ok(await t.pending(CLIENT));
   t.clear();
   await t.cb(CLIENT, `cap:${CLIENT}:${answer}`);
-  assert.equal(t.pending.size, 0);
+  assert.equal(await t.pending(CLIENT), null);
   assert.ok(t.did('restrictChatMember', p => p.user_id === CLIENT && p.permissions.can_send_messages === true));
   await t.tick(200_000); // таймер отменён, кика нет
   assert.ok(!t.did('banChatMember'));
@@ -240,4 +238,14 @@ test('команды админа: /ban ответом', async () => {
   await t.msg(CLIENT, '/ban', { entities: [{ type: 'bot_command', offset: 0, length: 4 }],
     reply_to_message: { message_id: 43, date: 0, chat: { id: GROUP, type: 'supergroup' }, from: user(ALIIA), text: 'x' } });
   assert.ok(!t.did('banChatMember'));
+});
+
+test('уведомления бота удаляются сами через 30 секунд', async () => {
+  const t = setup();
+  await t.msg(CLIENT, 'мой номер +7 999 123-45-67');
+  const noticeId = 5000 + t.calls.filter(c => c.method === 'sendMessage').length;
+  await t.tick(10_000);
+  assert.ok(!deleted(t, noticeId));
+  await t.tick(25_000);
+  assert.ok(deleted(t, noticeId));
 });

@@ -1,5 +1,3 @@
-import 'dotenv/config';
-
 export interface Config {
   token: string;
   /** Группы, которые бот охраняет. Пусто: любая группа, куда его добавили (id пишется в лог) */
@@ -31,7 +29,7 @@ const nums = (v?: string) => (v ?? '').split(',').map(s => Number(s.trim())).fil
 const strs = (v?: string) => (v ?? '').split(',').map(s => s.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
 const int = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) ? Number(v) : d);
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export function loadConfig(env: Record<string, string | undefined>): Config {
   const token = env.GUARD_BOT_TOKEN;
   if (!token) throw new Error('Нет GUARD_BOT_TOKEN в .env (токен бота-модератора от @BotFather)');
   return {

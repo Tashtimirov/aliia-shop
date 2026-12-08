@@ -1,0 +1,18 @@
+# Cloudflare Workers (бесплатный тариф). Токен бота задаётся секретом GUARD_BOT_TOKEN в панели Cloudflare,
+# НЕ здесь. База D1 создаётся автоматически при первом деплое.
+name = "aliia-guard"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "aliia-guard"
+
+[vars]
+# id группы Алии (узнать командой /chatid) и Telegram id Алии и Ильдара (/id), через запятую
+GROUP_IDS = ""
+TRUSTED_IDS = ""
