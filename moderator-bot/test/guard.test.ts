@@ -249,3 +249,11 @@ test('уведомления бота удаляются сами через 30 
   await t.tick(25_000);
   assert.ok(deleted(t, noticeId));
 });
+
+test('в канал бот ничего не пишет, когда его делают админом', async () => {
+  const t = setup();
+  await t.bot.handleUpdate({ update_id: 9998, my_chat_member: { chat: { id: GROUP, type: 'channel', title: 'Канал' },
+    from: user(ALIIA), date: 0, old_chat_member: { status: 'left', user: user(BOT_ID) },
+    new_chat_member: { status: 'administrator', user: user(BOT_ID), can_delete_messages: true } } } as any);
+  assert.ok(!t.did('sendMessage'));
+});

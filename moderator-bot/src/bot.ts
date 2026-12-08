@@ -178,7 +178,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   bot.on('my_chat_member', async ctx => {
     const { chat, new_chat_member: n } = ctx.myChatMember;
-    if (chat.type === 'private') return;
+    if (chat.type === 'private' || chat.type === 'channel') return; // в каналах бот ничего не пишет
     if (!guarded(chat.id)) {
       if (n.status !== 'left' && n.status !== 'kicked') {
         log('Меня добавили в чужую группу, выхожу:', chat.id, 'title' in chat ? chat.title : '');
