@@ -300,13 +300,14 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     // Ссылки, в т.ч. кнопки под сообщением
     const urls = extractUrls(text, entities);
     for (const row of msg.reply_markup?.inline_keyboard ?? []) for (const b of row) if ('url' in b && b.url) urls.push(b.url);
-    if (urls.some(u => !isAllowedUrl(u, config.allowedLinks))) {
+    const allowedLinks = [...config.allowedLinks, `t.me/${bot.botInfo.username}`]; // ссылки на самого бота всегда можно
+    if (urls.some(u => !isAllowedUrl(u, allowedLinks))) {
       return violation(chatId, msg, user, 'сторонние ссылки запрещены');
     }
 
     // @упоминания чужих каналов и групп
     for (const m of extractMentions(text, entities)) {
-      if (config.allowedUsernames.includes(m)) continue;
+      if (config.allowedUsernames.includes(m) || m === bot.botInfo.username?.toLowerCase()) continue;
       if (await isPublicChat(m)) return violation(chatId, msg, user, 'реклама сторонних каналов');
     }
 
