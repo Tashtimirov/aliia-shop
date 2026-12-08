@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBot } from '../src/bot.ts';
 import { DEFAULT_ALLOWED_LINKS, DEFAULT_ALLOWED_USERNAMES, type Config } from '../src/config.ts';
-import { extractUrls, findPhone, isAllowedUrl } from '../src/filters.ts';
+import { dmSpamReason, extractUrls, findPhone, isAllowedUrl } from '../src/filters.ts';
 import { MemoryStore } from '../src/store.ts';
 
 // ---------- Фильтры ----------
@@ -248,4 +248,80 @@ test('уведомления бота удаляются сами через 30 
   assert.ok(!deleted(t, noticeId));
   await t.tick(25_000);
   assert.ok(deleted(t, noticeId));
+});
+
+test('в канал бот ничего не пишет, когда его делают админом', async () => {
+  const t = setup();
+  await t.bot.handleUpdate({ update_id: 9998, my_chat_member: { chat: { id: GROUP, type: 'channel', title: 'Канал' },
+    from: user(ALIIA), date: 0, old_chat_member: { status: 'left', user: user(BOT_ID) },
+    new_chat_member: { status: 'administrator', user: user(BOT_ID), can_delete_messages: true } } } as any);
+  assert.ok(!t.did('sendMessage'));
+});
+
+// ---------- Личка Алии (Telegram Business) ----------
+
+test('спам в личке: что считаем спамом', () => {
+  const r = (t: string, e: any[] = []) => dmSpamReason(t, e, DEFAULT_ALLOWED_LINKS);
+  assert.equal(r('Здравствуйте! Есть такая кофта? https://www.uniqlo.com/th/en/products/E465185-000'), null);
+  assert.equal(r('мой номер +7 999 123-45-67, доставка в Казань'), null);
+  assert.equal(r('подписалась на ваш канал t.me/fromthailand_rus'), null);
+  assert.ok(r('вступай t.me/+AbCdEf'));
+  assert.ok(r('пиши wa.me/66812345678'));
+  assert.ok(r('смотри', [{ type: 'text_link', offset: 0, length: 6, url: 'https://bit.ly/x' }]));
+  assert.ok(r('Пассивный доход от 5000 в день'));
+  assert.ok(r('Покупаю USDT выгодно'));
+});
+
+function biz() {
+  const t = setup();
+  const CONN = 'conn1', OWNER = ALIIA, OWNER_CHAT = ALIIA, STRANGER = 400;
+  const connect = (rights: any = { can_delete_all_messages: true }) => t.bot.handleUpdate({ update_id: 50_000,
+    business_connection: { id: CONN, user: user(OWNER), user_chat_id: OWNER_CHAT, date: 0, rights, is_enabled: true } } as any);
+  let id = 100;
+  const dm = (from: number, text: string, extra: any = {}) => t.bot.handleUpdate({ update_id: 50_000 + ++id,
+    business_message: { business_connection_id: CONN, message_id: id, date: 0, chat: { id: from === OWNER ? STRANGER : from, type: 'private', first_name: 'x' },
+      from: user(from), text, ...extra } } as any);
+  return { ...t, connect, dm, CONN, OWNER, OWNER_CHAT, STRANGER };
+}
+
+test('личка: подключение, удаление спама, отчёт Алие', async () => {
+  const t = biz();
+  await t.connect();
+  assert.match(t.lastText(), /подключён к вашей личке/);
+  t.clear();
+
+  await t.dm(t.STRANGER, 'Здравствуйте, есть M? https://www.uniqlo.com/th/en/products/E1', { entities: [{ type: 'url', offset: 22, length: 40 }] });
+  await t.dm(t.STRANGER, 'мой номер +7 999 123-45-67');
+  assert.equal(t.calls.length, 0, 'обычные сообщения клиентов не трогаем');
+
+  await t.dm(t.STRANGER, 'Пассивный доход от 3000 в день, пиши');
+  assert.ok(t.did('deleteBusinessMessages', p => p.business_connection_id === t.CONN));
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /Удалил спам/.test(p.text) && /Пассивный доход/.test(p.text)));
+  t.clear();
+
+  await t.dm(t.STRANGER, 'Новый канал скидок @spam_channel', { entities: [{ type: 'mention', offset: 19, length: 13 }] });
+  assert.ok(t.did('deleteBusinessMessages'));
+  t.clear();
+
+  await t.dm(t.OWNER, 'вот ссылка t.me/+secret на группу'); // сообщения самой Алии не трогаем
+  assert.equal(t.calls.length, 0);
+});
+
+test('личка: без права удаления только предупреждает', async () => {
+  const t = biz();
+  await t.connect({});
+  assert.match(t.lastText(), /без права удалять/);
+  t.clear();
+  await t.dm(t.STRANGER, 'вступай t.me/+AbCdEf');
+  assert.ok(!t.did('deleteBusinessMessages'));
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /удалить не смог/.test(p.text)));
+});
+
+test('личка: команды незнакомцев не вызывают ответов от имени Алии', async () => {
+  const t = biz();
+  await t.connect();
+  t.clear();
+  await t.dm(t.STRANGER, '/id', { entities: [{ type: 'bot_command', offset: 0, length: 3 }] });
+  await t.dm(t.STRANGER, '/start', { entities: [{ type: 'bot_command', offset: 0, length: 6 }] });
+  assert.equal(t.calls.length, 0);
 });

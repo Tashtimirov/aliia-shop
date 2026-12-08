@@ -65,3 +65,26 @@ export function findPhone(text: string, entities: Entity[] = []): string | null 
 export function fingerprint(text: string): string {
   return text.toLowerCase().replace(/\s+/g, ' ').trim();
 }
+
+// ---------- Личка Алии (Telegram Business) ----------
+
+const SHORTENERS = ['bit.ly', 'tinyurl.com', 'cutt.ly', 'clck.ru', 'goo.su', 't.ly', 'is.gd', 'shorturl.at', 'rb.gy', 'vk.cc', 'tiny.cc', 'ow.ly'];
+const SPAM_WORDS = /(usdt|крипт[оа]\w*|криптовалют\w*|казино|ставк\w* на спорт|пассивн\w* доход|заработ\w* от \d|доход от \d|инвестиц\w*|арбитраж\w*|трейдинг\w*|интим\w*|эскорт\w*)/i;
+
+/**
+ * Явный спам во входящих в личку. Намеренно мягче, чем в группе: клиенты присылают Алие
+ * ссылки на товары, фото и свои телефоны, всё это остаётся. Возвращает причину или null.
+ */
+export function dmSpamReason(text: string, entities: Entity[], allowedLinks: string[]): string | null {
+  for (const raw of extractUrls(text, entities)) {
+    let host = '';
+    try { host = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase().replace(/^www\./, ''); } catch { /* ignore */ }
+    if (raw.toLowerCase().startsWith('tg:')) return 'ссылка tg://';
+    if (/^(t|telegram)\.me$/.test(host) && !isAllowedUrl(raw, allowedLinks)) return 'ссылка на чужую группу, канал или бота';
+    if (host === 'wa.me' || host.endsWith('whatsapp.com')) return 'ссылка на WhatsApp';
+    if (SHORTENERS.some(s => host === s || host.endsWith('.' + s))) return 'сокращённая ссылка';
+  }
+  const m = text.match(SPAM_WORDS);
+  if (m) return `спам-слова («${m[0]}»)`;
+  return null;
+}
