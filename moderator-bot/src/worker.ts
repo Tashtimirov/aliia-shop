@@ -17,7 +17,7 @@ async function secretFor(token: string) {
 }
 
 async function get(env: Env) {
-  const token = env.GUARD_BOT_TOKEN;
+  const token = env.GUARD_BOT_TOKEN?.trim();
   if (!token) throw new Error('Нет секрета GUARD_BOT_TOKEN в настройках воркера');
   if (cached?.token !== token) {
     const strEnv = Object.fromEntries(Object.entries(env).filter(([, v]) => typeof v === 'string')) as Record<string, string>;
@@ -42,16 +42,24 @@ export default {
     if (url.pathname === '/tg' && req.method === 'POST') return g.handle(req);
     if (url.pathname === '/setup') {
       // Подключить бота к этому адресу. Безопасно открывать повторно: вебхук всегда ведёт сюда же.
-      await g.bot.api.setWebhook(`${url.origin}/tg`, { secret_token: g.secret, allowed_updates: [...ALLOWED_UPDATES], drop_pending_updates: true });
-      for (const c of COMMANDS) await g.bot.api.setMyCommands(c.commands, { scope: c.scope });
-      const me = await g.bot.api.getMe();
-      return text(`Готово! @${me.username} подключён и охраняет группу.\nТеперь добавьте его в группу админом (права: удаление сообщений и блокировка участников).`);
+      try {
+        const me = await g.bot.api.getMe();
+        await g.bot.api.setWebhook(`${url.origin}/tg`, { secret_token: g.secret, allowed_updates: [...ALLOWED_UPDATES], drop_pending_updates: true });
+        for (const c of COMMANDS) await g.bot.api.setMyCommands(c.commands, { scope: c.scope });
+        return text(`Готово! @${me.username} подключён и охраняет группу.\nТеперь добавьте его в группу админом (права: удаление сообщений и блокировка участников).`);
+      } catch (err) {
+        const msg = (err as { description?: string }).description ?? (err as Error).message;
+        const hint = /unauthorized|not found/i.test(msg)
+          ? 'Телеграм не принял токен: проверьте, что в секрет GUARD_BOT_TOKEN вставлен актуальный токен от @BotFather целиком, и нажата кнопка Deploy.'
+          : '';
+        return text(`Не получилось подключить бота: ${msg.replaceAll(g.token, '***')}\n${hint}`, 500);
+      }
     }
     return text('Aliia group guard работает.');
   },
 
   async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
-    if (!env.GUARD_BOT_TOKEN) return;
+    if (!env.GUARD_BOT_TOKEN?.trim()) return;
     ctx.waitUntil((await get(env)).runJobs());
   },
 };

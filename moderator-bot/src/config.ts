@@ -30,7 +30,7 @@ const strs = (v?: string) => (v ?? '').split(',').map(s => s.trim().toLowerCase(
 const int = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) ? Number(v) : d);
 
 export function loadConfig(env: Record<string, string | undefined>): Config {
-  const token = env.GUARD_BOT_TOKEN;
+  const token = env.GUARD_BOT_TOKEN?.trim();
   if (!token) throw new Error('Нет GUARD_BOT_TOKEN в .env (токен бота-модератора от @BotFather)');
   return {
     token,
