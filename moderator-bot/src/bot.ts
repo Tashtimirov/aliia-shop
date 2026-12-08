@@ -2,14 +2,12 @@ import { Bot, type BotConfig, type Context, InlineKeyboard } from 'grammy';
 import type { ChatPermissions, Message, User } from 'grammy/types';
 import type { Config } from './config.ts';
 import { extractMentions, extractUrls, findPhone, fingerprint, isAllowedUrl, type Entity } from './filters.ts';
-import { SlidingCounter, Strikes } from './limits.ts';
+import type { GuardStore } from './store.ts';
 
-type Cancel = () => void;
 export interface Deps {
   config: Config;
+  store: GuardStore;
   now?: () => number;
-  /** Отложенный запуск (в тестах подменяется) */
-  schedule?: (fn: () => void, ms: number) => Cancel;
   log?: (...args: unknown[]) => void;
 }
 
@@ -26,20 +24,16 @@ const MUTED: ChatPermissions = {
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const who = (u: User) => `<a href="tg://user?id=${u.id}">${esc(u.first_name || 'Участник')}</a>`;
 
-interface Pending { answer: string; messageId?: number; cancel: Cancel }
+interface Pending { answer: string; messageId?: number }
+const DAY_MS = 24 * 3600_000;
 
 export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
-  const { config } = deps;
+  const { config, store } = deps;
   const now = deps.now ?? Date.now;
   const log = deps.log ?? console.log;
-  const schedule = deps.schedule ?? ((fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); });
   const bot = new Bot(config.token, botConfig);
 
-  const flood = new SlidingCounter(config.floodWindowSec * 1000);
-  const repeats = new SlidingCounter(config.repeatWindowMin * 60_000);
-  const strikes = new Strikes();
-  const pending = new Map<string, Pending>();
-  const recentJoins = new Map<string, number>();
+  // Кэши в памяти: при потере просто ещё раз спросим Телеграм
   const admins = new Map<number, { ids: Set<number>; at: number }>();
   const publicChats = new Map<string, boolean>();
   const key = (chatId: number, userId: number) => `${chatId}:${userId}`;
@@ -80,7 +74,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   async function notice(chatId: number, html: string) {
     try {
       const m = await bot.api.sendMessage(chatId, html, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-      schedule(() => { bot.api.deleteMessage(chatId, m.message_id).catch(() => {}); }, NOTICE_TTL_MS);
+      await store.addJob(now() + NOTICE_TTL_MS, 'delete', { chatId, messageId: m.message_id });
     } catch (err) {
       log('Не удалось отправить уведомление', (err as Error).message);
     }
@@ -106,9 +100,8 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   async function onJoin(chatId: number, user: User, adderId: number | undefined) {
     if (user.id === bot.botInfo.id) return;
     const k = key(chatId, user.id);
-    const last = recentJoins.get(k);
-    if (last && now() - last < 60_000) return; // одно вступление приходит двумя событиями
-    recentJoins.set(k, now());
+    if (await store.get(`join:${k}`, now())) return; // одно вступление приходит двумя событиями
+    await store.set(`join:${k}`, 1, now() + 60_000);
 
     if (user.is_bot) {
       if (adderId && adderId !== user.id && await isAdmin(chatId, adderId)) return;
@@ -124,23 +117,24 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const answer = options[Math.floor(Math.random() * options.length)];
     const kb = new InlineKeyboard();
     options.forEach(e => kb.text(e, `cap:${user.id}:${e}`));
-    const cancel = schedule(() => { void captchaTimeout(chatId, user.id); }, config.captchaTimeoutSec * 1000);
-    pending.set(k, { answer, cancel });
+    const p: Pending = { answer };
+    await store.set(`pending:${k}`, p, now() + DAY_MS);
+    await store.addJob(now() + config.captchaTimeoutSec * 1000, 'captcha', { chatId, userId: user.id });
     try {
       const m = await bot.api.sendMessage(chatId,
         `Здравствуйте, ${who(user)}! 👋 Это группа Алии.\nЧтобы писать, нажмите на ${answer} в течение ${Math.round(config.captchaTimeoutSec / 60) || 1} мин. Так мы защищаемся от спам-ботов.`,
         { parse_mode: 'HTML', reply_markup: kb });
-      const p = pending.get(k);
-      if (p) p.messageId = m.message_id;
+      p.messageId = m.message_id;
+      await store.set(`pending:${k}`, p, now() + DAY_MS);
     } catch (err) {
       log('Не удалось отправить капчу', (err as Error).message);
     }
   }
 
   async function captchaTimeout(chatId: number, userId: number) {
-    const p = pending.get(key(chatId, userId));
-    if (!p) return;
-    pending.delete(key(chatId, userId));
+    const p = await store.get<Pending>(`pending:${key(chatId, userId)}`, now());
+    if (!p) return; // уже прошёл капчу
+    await store.del(`pending:${key(chatId, userId)}`);
     if (p.messageId) await del(chatId, p.messageId);
     await kick(chatId, userId);
     log('Капча не пройдена (время вышло)', chatId, userId);
@@ -166,10 +160,9 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const userId = Number(ctx.match[1]);
     if (!chatId) return ctx.answerCallbackQuery();
     if (ctx.from.id !== userId) return ctx.answerCallbackQuery({ text: 'Эта кнопка для нового участника 🙂' });
-    const p = pending.get(key(chatId, userId));
+    const p = await store.get<Pending>(`pending:${key(chatId, userId)}`, now());
     if (!p) return ctx.answerCallbackQuery();
-    p.cancel();
-    pending.delete(key(chatId, userId));
+    await store.del(`pending:${key(chatId, userId)}`);
     if (p.messageId) await del(chatId, p.messageId);
     if (ctx.match[2] === p.answer) {
       await unmute(chatId, userId);
@@ -237,7 +230,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       await unmute(ctx.chat.id, target.id);
       return notice(ctx.chat.id, `🔊 ${who(target)} снова может писать.`);
     }
-    strikes.reset(k);
+    await store.del(`strikes:${k}`);
     return notice(ctx.chat.id, `Предупреждения ${who(target)} сброшены.`);
   });
 
@@ -245,7 +238,9 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   async function violation(chatId: number, msg: Message, user: User, reason: string) {
     await del(chatId, msg.message_id);
-    const n = strikes.add(key(chatId, user.id), now());
+    const sk = `strikes:${key(chatId, user.id)}`;
+    const n = ((await store.get<number>(sk, now())) ?? 0) + 1; // предупреждения сгорают через сутки
+    await store.set(sk, n, now() + DAY_MS);
     log('Нарушение', chatId, user.id, reason, `${n}/${config.strikesToBan}`);
     if (n >= config.strikesToBan) {
       await bot.api.banChatMember(chatId, user.id).catch(() => {});
@@ -272,11 +267,11 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const user = ctx.from;
     if (!user || await isAdmin(chatId, user.id)) return;
     const k = key(chatId, user.id);
-    if (pending.has(k)) return del(chatId, msg.message_id);
+    if (await store.get(`pending:${k}`, now())) return del(chatId, msg.message_id);
 
     // Флуд
-    if (flood.hit(k, now()) > config.floodMax) {
-      flood.reset(k);
+    if (await store.hit(`flood:${k}`, now(), config.floodWindowSec * 1000) > config.floodMax) {
+      await store.resetHits(`flood:${k}`);
       await del(chatId, msg.message_id);
       await mute(chatId, user.id, config.muteMin);
       return notice(chatId, `🔇 ${who(user)}, слишком много сообщений подряд. Пауза ${config.muteMin} мин.`);
@@ -286,7 +281,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const entities = (msg.entities ?? msg.caption_entities ?? []) as Entity[];
 
     // Повторы одного и того же текста
-    if (text.length >= 5 && repeats.hit(`${k}:${fingerprint(text)}`, now()) >= config.repeatMax) {
+    if (text.length >= 5 && await store.hit(`rep:${k}:${fingerprint(text)}`, now(), config.repeatWindowMin * 60_000) >= config.repeatMax) {
       await del(chatId, msg.message_id);
       await mute(chatId, user.id, config.muteMin);
       return notice(chatId, `🔇 ${who(user)}, одно и то же сообщение несколько раз. Пауза ${config.muteMin} мин.`);
@@ -324,5 +319,23 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   bot.catch(err => log('Ошибка обработки', err.error));
 
-  return { bot, pending };
+  let lastCleanup = 0;
+  /** Отложенные задачи: вызывать раз в несколько секунд (локально) или раз в минуту (Cloudflare cron) */
+  async function runJobs() {
+    for (const job of await store.takeDueJobs(now())) {
+      const d = job.data as { chatId: number; userId?: number; messageId?: number };
+      try {
+        if (job.kind === 'delete' && d.messageId) await del(d.chatId, d.messageId);
+        if (job.kind === 'captcha' && d.userId) await captchaTimeout(d.chatId, d.userId);
+      } catch (err) {
+        log('Ошибка задачи', job.kind, (err as Error).message);
+      }
+    }
+    if (now() - lastCleanup > 10 * 60_000) {
+      lastCleanup = now();
+      await store.cleanup(now());
+    }
+  }
+
+  return { bot, runJobs };
 }
