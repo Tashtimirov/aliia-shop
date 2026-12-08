@@ -1,7 +1,7 @@
 import { Bot, type BotConfig, type Context, InlineKeyboard } from 'grammy';
 import type { ChatPermissions, Message, User } from 'grammy/types';
 import type { Config } from './config.ts';
-import { extractMentions, extractUrls, findPhone, fingerprint, isAllowedUrl, type Entity } from './filters.ts';
+import { dmSpamReason, extractMentions, extractUrls, findPhone, fingerprint, isAllowedUrl, type Entity } from './filters.ts';
 import type { GuardStore } from './store.ts';
 
 export interface Deps {
@@ -94,6 +94,82 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true };
     await bot.api.restrictChatMember(chatId, userId, perms, { use_independent_chat_permissions: true }).catch(() => {});
   }
+
+  // ---------- Личка Алии через Telegram Business ----------
+  // Стоит первым: сообщения из лички Алии не должны попасть в обработчики команд и группы.
+  // Алия сама подключает бота: Настройки → Telegram Business → Чат-боты. Бот видит только чаты,
+  // которые она выбрала (лучше «Не-контакты»), удаляет явный спам и пересылает ей, что удалил.
+
+  interface Biz { ownerId: number; ownerChatId: number; canDelete: boolean; enabled: boolean }
+  const bizKey = (id: string) => `biz:${id}`;
+
+  async function getBiz(id: string): Promise<Biz | null> {
+    const cached = await store.get<Biz>(bizKey(id), now());
+    if (cached) return cached;
+    try {
+      const c = await bot.api.getBusinessConnection(id);
+      const biz: Biz = { ownerId: c.user.id, ownerChatId: c.user_chat_id, canDelete: !!c.rights?.can_delete_all_messages, enabled: c.is_enabled };
+      await store.set(bizKey(id), biz, now() + DAY_MS);
+      return biz;
+    } catch (err) {
+      log('Не удалось получить бизнес-подключение', (err as Error).message);
+      return null;
+    }
+  }
+
+  bot.on('business_connection', async ctx => {
+    const c = ctx.businessConnection;
+    const biz: Biz = { ownerId: c.user.id, ownerChatId: c.user_chat_id, canDelete: !!c.rights?.can_delete_all_messages, enabled: c.is_enabled };
+    await store.set(bizKey(c.id), biz, now() + DAY_MS);
+    log('Бизнес-подключение', c.user.id, c.is_enabled ? 'включено' : 'выключено', biz.canDelete ? 'может удалять' : 'без права удаления');
+    if (!c.is_enabled) return;
+    const text = biz.canDelete
+      ? '🛡 Я подключён к вашей личке. Буду удалять явный спам от незнакомцев и присылать сюда, что удалил. Обычные сообщения, ссылки на товары и номера телефонов не трогаю.'
+      : '⚠️ Я подключён, но без права удалять сообщения. Включите его: Настройки → Telegram Business → Чат-боты → @' + bot.botInfo.username + ' → разрешить «Удалять сообщения».';
+    await bot.api.sendMessage(biz.ownerChatId, text).catch(() => {});
+  });
+
+  bot.on(['business_message', 'edited_business_message'], async ctx => {
+    const msg = ctx.businessMessage ?? ctx.editedBusinessMessage;
+    const connId = msg?.business_connection_id;
+    if (!msg || !connId || !msg.from) return;
+    const biz = await getBiz(connId);
+    if (!biz?.enabled || msg.from.id === biz.ownerId) return; // свои сообщения Алии не проверяем
+
+    const text = msg.text ?? msg.caption ?? '';
+    const entities = (msg.entities ?? msg.caption_entities ?? []) as Entity[];
+    const allowedLinks = [...config.allowedLinks, `t.me/${bot.botInfo.username}`];
+    let reason = dmSpamReason(text, entities, allowedLinks);
+    const origin = msg.forward_origin;
+    if (!reason && origin && (origin.type === 'channel' || origin.type === 'chat')) {
+      const c = origin.type === 'channel' ? origin.chat : origin.sender_chat;
+      const uname = ('username' in c ? c.username : undefined)?.toLowerCase();
+      if (!(uname && config.allowedUsernames.includes(uname))) reason = 'пересылка из чужого канала';
+    }
+    if (!reason) {
+      for (const m of extractMentions(text, entities)) {
+        if (config.allowedUsernames.includes(m) || m === bot.botInfo.username?.toLowerCase()) continue;
+        if (m.endsWith('bot') || await isPublicChat(m)) { reason = 'реклама чужого канала или бота'; break; }
+      }
+    }
+    if (!reason) return;
+
+    log('Спам в личке', msg.from.id, reason);
+    let deletedOk = false;
+    if (biz.canDelete) {
+      deletedOk = await bot.api.deleteBusinessMessages(connId, [msg.message_id]).then(() => true, err => {
+        log('Не удалось удалить сообщение в личке', (err as Error).message);
+        return false;
+      });
+    }
+    const from = msg.from;
+    const name = esc([from.first_name, from.last_name].filter(Boolean).join(' ') || 'без имени');
+    const head = deletedOk ? '🛡 Удалил спам в вашей личке' : '⚠️ Похоже на спам в вашей личке (удалить не смог)';
+    const body = text ? `\n\n<blockquote>${esc(text.slice(0, 700))}${text.length > 700 ? '…' : ''}</blockquote>` : '';
+    await bot.api.sendMessage(biz.ownerChatId,
+      `${head}\nОт: <a href="tg://user?id=${from.id}">${name}</a>${from.username ? ' @' + esc(from.username) : ''}\nПричина: ${esc(reason)}${body}\n\nЕсли это был клиент, напишите ему сами.`,
+      { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }).catch(() => {});
+  });
 
   // ---------- Новые участники: капча, чужие боты ----------
 

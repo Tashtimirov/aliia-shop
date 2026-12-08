@@ -1,6 +1,6 @@
 import type { BotCommand, BotCommandScope } from 'grammy/types';
 
-export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'chat_member', 'my_chat_member'] as const;
+export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'chat_member', 'my_chat_member', 'business_connection', 'business_message', 'edited_business_message'] as const;
 
 export const COMMANDS: { scope: BotCommandScope; commands: BotCommand[] }[] = [
   { scope: { type: 'all_private_chats' }, commands: [{ command: 'id', description: 'Узнать свой Telegram id' }] },
