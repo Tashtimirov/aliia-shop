@@ -14,7 +14,7 @@ test('белый список ссылок', () => {
   assert.ok(ok('https://t.me/fromthailand_rus/123'));
   assert.ok(ok('https://T.me/FromThailand_rus'));
   assert.ok(ok('https://www.instagram.com/aliia.buyer/'));
-  assert.ok(ok('https://t.me/Alliabuyer_bot?start=ref_1'));
+  assert.ok(ok('https://t.me/aliiabuyer_bot?start=ref_1'));
   assert.ok(!ok('https://t.me/fromthailand_rus_fake'));
   assert.ok(!ok('https://t.me/+AbCdEf'));
   assert.ok(!ok('https://instagram.com/other'));
@@ -55,7 +55,7 @@ function setup() {
   const logs: unknown[][] = [];
   const store = new MemoryStore();
   const { bot, runJobs } = createBot({ config, store, now: () => clock, log: (...a) => logs.push(a) }, {
-    botInfo: { id: BOT_ID, is_bot: true, first_name: 'Guard', username: 'Alliabuyer_bot', can_join_groups: true,
+    botInfo: { id: BOT_ID, is_bot: true, first_name: 'Guard', username: 'aliiabuyer_bot', can_join_groups: true,
       can_read_all_group_messages: true, supports_inline_queries: false, can_connect_to_business: false,
       has_main_web_app: false } as any,
   });

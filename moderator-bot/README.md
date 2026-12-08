@@ -1,4 +1,4 @@
-# Охранник группы Алии (@Alliabuyer_bot)
+# Охранник группы Алии (@aliiabuyer_bot)
 
 Бот-модератор для Телеграм-группы клиентов Алии. Работает сам, Алии ничего нажимать не нужно.
 
@@ -35,14 +35,14 @@
 
 ### Первый запуск
 
-1. **Новый токен.** @BotFather → `/revoke` → @Alliabuyer_bot. Новый токен никому не отправлять.
+1. **Новый токен.** @BotFather → `/revoke` → @aliiabuyer_bot. Новый токен никому не отправлять.
 2. **Аккаунт Cloudflare:** dash.cloudflare.com/sign-up (почта и пароль).
 3. **Подключить репозиторий:** Workers & Pages → Create → Import a repository → GitHub → `aliia-shop`. Настройки:
    - Project name: `aliia-guard`
    - Root directory (Path): `moderator-bot`
    - Build command: пусто; Deploy command: `npx wrangler deploy`
 4. **Токен:** воркер `aliia-guard` → Settings → Variables and Secrets → Add → тип **Secret**, имя `GUARD_BOT_TOKEN`, значение: токен. Deploy.
-5. **Включить вебхук:** открыть в браузере `https://aliia-guard.<ваш-поддомен>.workers.dev/setup`. Должно появиться «Готово! @Alliabuyer_bot подключён».
+5. **Включить вебхук:** открыть в браузере `https://aliia-guard.<ваш-поддомен>.workers.dev/setup`. Должно появиться «Готово! @aliiabuyer_bot подключён».
 6. **Добавить в группу админом** (см. ниже), написать в группе `/chatid`, а боту в личку `/id` (Алия и Ильдар). Эти числа вписать в `wrangler.toml` (`GROUP_IDS`, `TRUSTED_IDS`) и закоммитить: Cloudflare сам пересоберёт бота.
 
 Каждый пуш в main автоматически обновляет бота.
@@ -62,11 +62,11 @@ npm start                # long polling; вебхук Cloudflare при этом
 
 ## Как подключить к группе
 
-1. Группа → ✏️ Изменить → Администраторы → Добавить администратора → `@Alliabuyer_bot`. Включить только:
+1. Группа → ✏️ Изменить → Администраторы → Добавить администратора → `@aliiabuyer_bot`. Включить только:
    - ✅ Удаление сообщений
    - ✅ Блокировка участников
    - всё остальное выключить.
-2. **Запретить добавлять бота в другие группы:** @BotFather → `/mybots` → @Alliabuyer_bot → Bot Settings → Allow Groups? → **Turn groups off**. Из группы Алии он не выйдет.
+2. **Запретить добавлять бота в другие группы:** @BotFather → `/mybots` → @aliiabuyer_bot → Bot Settings → Allow Groups? → **Turn groups off**. Из группы Алии он не выйдет.
 
 Проверить: зайти в группу со второго аккаунта, должна появиться капча (кнопки пропадают в течение 1–3 минут, если не нажать); отправить ссылку на посторонний сайт, она должна исчезнуть.
 

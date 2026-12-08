@@ -18,19 +18,19 @@ export interface Config {
 }
 
 export const DEFAULT_ALLOWED_LINKS = [
-  't.me/fromthailand_rus', 'telegram.me/fromthailand_rus', 't.me/alliabuyer_bot',
+  't.me/fromthailand_rus', 'telegram.me/fromthailand_rus', 't.me/aliiabuyer_bot',
   'instagram.com/aliia.buyer',
   'uniqlo.com', 'zara.com',
   'cdek.ru', 'lightlogistic.ru',
 ];
-export const DEFAULT_ALLOWED_USERNAMES = ['fromthailand_rus', 'alliabuyer_bot'];
+export const DEFAULT_ALLOWED_USERNAMES = ['fromthailand_rus', 'aliiabuyer_bot'];
 
 const nums = (v?: string) => (v ?? '').split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n !== 0);
 const strs = (v?: string) => (v ?? '').split(',').map(s => s.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
 const int = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) ? Number(v) : d);
 
 export function loadConfig(env: Record<string, string | undefined>): Config {
-  const token = env.GUARD_BOT_TOKEN;
+  const token = env.GUARD_BOT_TOKEN?.trim();
   if (!token) throw new Error('Нет GUARD_BOT_TOKEN в .env (токен бота-модератора от @BotFather)');
   return {
     token,
