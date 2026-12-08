@@ -1,0 +1,23 @@
+{
+  "name": "aliia-group-guard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Бот-модератор Телеграм-группы Алии: капча, антиспам, фильтр ссылок и телефонов",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "dev": "tsx watch src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "grammy": "^1.48.0",
+    "tsx": "^4.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}

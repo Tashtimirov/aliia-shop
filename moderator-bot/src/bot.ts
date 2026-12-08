@@ -1,0 +1,328 @@
+import { Bot, type BotConfig, type Context, InlineKeyboard } from 'grammy';
+import type { ChatPermissions, Message, User } from 'grammy/types';
+import type { Config } from './config.ts';
+import { extractMentions, extractUrls, findPhone, fingerprint, isAllowedUrl, type Entity } from './filters.ts';
+import { SlidingCounter, Strikes } from './limits.ts';
+
+type Cancel = () => void;
+export interface Deps {
+  config: Config;
+  now?: () => number;
+  /** Отложенный запуск (в тестах подменяется) */
+  schedule?: (fn: () => void, ms: number) => Cancel;
+  log?: (...args: unknown[]) => void;
+}
+
+const CAPTCHA_EMOJI = ['🍌', '🍎', '🍉', '🍓', '🥥', '🍍', '🥭', '🍋'];
+const NOTICE_TTL_MS = 30_000;
+const ADMIN_CACHE_MS = 10 * 60_000;
+const MUTED: ChatPermissions = {
+  can_send_messages: false, can_send_audios: false, can_send_documents: false, can_send_photos: false,
+  can_send_videos: false, can_send_video_notes: false, can_send_voice_notes: false, can_send_polls: false,
+  can_send_other_messages: false, can_add_web_page_previews: false, can_invite_users: false,
+  can_change_info: false, can_pin_messages: false, can_manage_topics: false,
+};
+
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const who = (u: User) => `<a href="tg://user?id=${u.id}">${esc(u.first_name || 'Участник')}</a>`;
+
+interface Pending { answer: string; messageId?: number; cancel: Cancel }
+
+export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
+  const { config } = deps;
+  const now = deps.now ?? Date.now;
+  const log = deps.log ?? console.log;
+  const schedule = deps.schedule ?? ((fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); });
+  const bot = new Bot(config.token, botConfig);
+
+  const flood = new SlidingCounter(config.floodWindowSec * 1000);
+  const repeats = new SlidingCounter(config.repeatWindowMin * 60_000);
+  const strikes = new Strikes();
+  const pending = new Map<string, Pending>();
+  const recentJoins = new Map<string, number>();
+  const admins = new Map<number, { ids: Set<number>; at: number }>();
+  const publicChats = new Map<string, boolean>();
+  const key = (chatId: number, userId: number) => `${chatId}:${userId}`;
+
+  const guarded = (chatId: number) => !config.groupIds.length || config.groupIds.includes(chatId);
+
+  async function isAdmin(chatId: number, userId: number): Promise<boolean> {
+    if (config.trustedIds.includes(userId)) return true;
+    let entry = admins.get(chatId);
+    if (!entry || now() - entry.at > ADMIN_CACHE_MS) {
+      try {
+        const list = await bot.api.getChatAdministrators(chatId);
+        entry = { ids: new Set(list.map(a => a.user.id)), at: now() };
+        admins.set(chatId, entry);
+      } catch (err) {
+        log('Не удалось получить список админов', chatId, (err as Error).message);
+        return false;
+      }
+    }
+    return entry.ids.has(userId);
+  }
+
+  /** @username — это публичный канал или группа (реклама), а не человек? */
+  async function isPublicChat(username: string): Promise<boolean> {
+    const cached = publicChats.get(username);
+    if (cached !== undefined) return cached;
+    let result = false;
+    try {
+      const chat = await bot.api.getChat('@' + username);
+      result = chat.type !== 'private';
+    } catch {
+      result = false; // людей по нику бот найти не может: это обычное упоминание участника
+    }
+    publicChats.set(username, result);
+    return result;
+  }
+
+  async function notice(chatId: number, html: string) {
+    try {
+      const m = await bot.api.sendMessage(chatId, html, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+      schedule(() => { bot.api.deleteMessage(chatId, m.message_id).catch(() => {}); }, NOTICE_TTL_MS);
+    } catch (err) {
+      log('Не удалось отправить уведомление', (err as Error).message);
+    }
+  }
+
+  const del = (chatId: number, messageId: number) => bot.api.deleteMessage(chatId, messageId).catch(() => {});
+  const kick = async (chatId: number, userId: number) => {
+    await bot.api.banChatMember(chatId, userId).catch(() => {});
+    await bot.api.unbanChatMember(chatId, userId, { only_if_banned: true }).catch(() => {});
+  };
+  const mute = (chatId: number, userId: number, minutes: number) =>
+    bot.api.restrictChatMember(chatId, userId, MUTED, { until_date: Math.floor(now() / 1000) + minutes * 60 }).catch(() => {});
+  async function unmute(chatId: number, userId: number) {
+    const chat = await bot.api.getChat(chatId).catch(() => null);
+    const perms: ChatPermissions = chat?.permissions ?? { can_send_messages: true, can_send_audios: true,
+      can_send_documents: true, can_send_photos: true, can_send_videos: true, can_send_video_notes: true,
+      can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true, can_add_web_page_previews: true };
+    await bot.api.restrictChatMember(chatId, userId, perms, { use_independent_chat_permissions: true }).catch(() => {});
+  }
+
+  // ---------- Новые участники: капча, чужие боты ----------
+
+  async function onJoin(chatId: number, user: User, adderId: number | undefined) {
+    if (user.id === bot.botInfo.id) return;
+    const k = key(chatId, user.id);
+    const last = recentJoins.get(k);
+    if (last && now() - last < 60_000) return; // одно вступление приходит двумя событиями
+    recentJoins.set(k, now());
+
+    if (user.is_bot) {
+      if (adderId && adderId !== user.id && await isAdmin(chatId, adderId)) return;
+      await bot.api.banChatMember(chatId, user.id).catch(() => {});
+      log('Удалён чужой бот', user.username, 'добавил', adderId);
+      await notice(chatId, `🤖 Бот @${esc(user.username ?? '?')} удалён: ботов в группу добавляют только админы.`);
+      return;
+    }
+    if (await isAdmin(chatId, user.id)) return;
+
+    await mute(chatId, user.id, 24 * 60); // до прохождения капчи писать нельзя
+    const options = [...CAPTCHA_EMOJI].sort(() => Math.random() - 0.5).slice(0, 4);
+    const answer = options[Math.floor(Math.random() * options.length)];
+    const kb = new InlineKeyboard();
+    options.forEach(e => kb.text(e, `cap:${user.id}:${e}`));
+    const cancel = schedule(() => { void captchaTimeout(chatId, user.id); }, config.captchaTimeoutSec * 1000);
+    pending.set(k, { answer, cancel });
+    try {
+      const m = await bot.api.sendMessage(chatId,
+        `Здравствуйте, ${who(user)}! 👋 Это группа Алии.\nЧтобы писать, нажмите на ${answer} в течение ${Math.round(config.captchaTimeoutSec / 60) || 1} мин. Так мы защищаемся от спам-ботов.`,
+        { parse_mode: 'HTML', reply_markup: kb });
+      const p = pending.get(k);
+      if (p) p.messageId = m.message_id;
+    } catch (err) {
+      log('Не удалось отправить капчу', (err as Error).message);
+    }
+  }
+
+  async function captchaTimeout(chatId: number, userId: number) {
+    const p = pending.get(key(chatId, userId));
+    if (!p) return;
+    pending.delete(key(chatId, userId));
+    if (p.messageId) await del(chatId, p.messageId);
+    await kick(chatId, userId);
+    log('Капча не пройдена (время вышло)', chatId, userId);
+  }
+
+  bot.on('chat_member', async ctx => {
+    const { old_chat_member: o, new_chat_member: n, chat, from } = ctx.chatMember;
+    if (!guarded(chat.id)) return;
+    const wasIn = ['member', 'administrator', 'creator'].includes(o.status) || (o.status === 'restricted' && o.is_member);
+    const isIn = ['member', 'administrator', 'creator'].includes(n.status) || (n.status === 'restricted' && n.is_member);
+    if (!wasIn && isIn) await onJoin(chat.id, n.user, from.id);
+  });
+
+  bot.on('message:new_chat_members', async ctx => {
+    if (!guarded(ctx.chat.id)) return;
+    await del(ctx.chat.id, ctx.msg.message_id);
+    for (const u of ctx.msg.new_chat_members) await onJoin(ctx.chat.id, u, ctx.from?.id);
+  });
+  bot.on('message:left_chat_member', ctx => (guarded(ctx.chat.id) ? del(ctx.chat.id, ctx.msg.message_id) : undefined));
+
+  bot.callbackQuery(/^cap:(\d+):(.+)$/, async ctx => {
+    const chatId = ctx.chat?.id;
+    const userId = Number(ctx.match[1]);
+    if (!chatId) return ctx.answerCallbackQuery();
+    if (ctx.from.id !== userId) return ctx.answerCallbackQuery({ text: 'Эта кнопка для нового участника 🙂' });
+    const p = pending.get(key(chatId, userId));
+    if (!p) return ctx.answerCallbackQuery();
+    p.cancel();
+    pending.delete(key(chatId, userId));
+    if (p.messageId) await del(chatId, p.messageId);
+    if (ctx.match[2] === p.answer) {
+      await unmute(chatId, userId);
+      await ctx.answerCallbackQuery({ text: 'Спасибо! Добро пожаловать 💛' });
+    } else {
+      await ctx.answerCallbackQuery({ text: 'Неверно. Можно зайти снова и попробовать ещё раз.' });
+      await kick(chatId, userId);
+      log('Капча не пройдена (неверный ответ)', chatId, userId);
+    }
+  });
+
+  // ---------- Сам бот: добавили в группу ----------
+
+  bot.on('my_chat_member', async ctx => {
+    const { chat, new_chat_member: n } = ctx.myChatMember;
+    if (chat.type === 'private') return;
+    if (!guarded(chat.id)) {
+      if (n.status !== 'left' && n.status !== 'kicked') {
+        log('Меня добавили в чужую группу, выхожу:', chat.id, 'title' in chat ? chat.title : '');
+        await bot.api.leaveChat(chat.id).catch(() => {});
+      }
+      return;
+    }
+    if (n.status === 'member' || n.status === 'restricted') {
+      log('Добавлен в группу', chat.id, '— сделайте меня админом');
+      await bot.api.sendMessage(chat.id, 'Чтобы охранять группу, мне нужны права админа: «Удаление сообщений» и «Блокировка участников».').catch(() => {});
+    } else if (n.status === 'administrator') {
+      const missing = [!n.can_delete_messages && '«Удаление сообщений»', !n.can_restrict_members && '«Блокировка участников»'].filter(Boolean);
+      log('Стал админом в группе', chat.id, missing.length ? `не хватает прав: ${missing.join(', ')}` : 'все права есть');
+      if (missing.length) await bot.api.sendMessage(chat.id, `Не хватает прав: ${missing.join(', ')}.`).catch(() => {});
+    }
+  });
+
+  // ---------- Личка ----------
+
+  bot.chatType('private').command('start', ctx => ctx.reply(
+    'Я охраняю группу Алии от спама и мошенников. Заказы и вопросы пишите Алии в личные сообщения.'));
+  bot.chatType('private').command('id', ctx => ctx.reply(`Ваш Telegram id: ${ctx.from.id}`));
+
+  // ---------- Команды админов в группе ----------
+
+  const group = bot.chatType(['group', 'supergroup']);
+
+  group.command(['ban', 'mute', 'unmute', 'unwarn', 'chatid'], async (ctx, next) => {
+    const from = ctx.from;
+    const anonAdmin = ctx.msg.sender_chat?.id === ctx.chat.id;
+    if (!anonAdmin && !(from && await isAdmin(ctx.chat.id, from.id))) return next();
+    await del(ctx.chat.id, ctx.msg.message_id);
+    const cmd = ctx.msg.text!.split(/[\s@]/)[0].slice(1).toLowerCase();
+    if (cmd === 'chatid') return notice(ctx.chat.id, `id этой группы: <code>${ctx.chat.id}</code>`);
+    const target = ctx.msg.reply_to_message?.from;
+    if (!target || target.is_bot && target.id === bot.botInfo.id) return notice(ctx.chat.id, `Ответьте командой /${cmd} на сообщение нарушителя.`);
+    const k = key(ctx.chat.id, target.id);
+    if (cmd === 'ban') {
+      await del(ctx.chat.id, ctx.msg.reply_to_message!.message_id);
+      await bot.api.banChatMember(ctx.chat.id, target.id).catch(() => {});
+      return notice(ctx.chat.id, `⛔️ ${who(target)} заблокирован.`);
+    }
+    if (cmd === 'mute') {
+      const minutes = Number(ctx.match) > 0 ? Number(ctx.match) : config.muteMin;
+      await mute(ctx.chat.id, target.id, minutes);
+      return notice(ctx.chat.id, `🔇 ${who(target)} не может писать ${minutes} мин.`);
+    }
+    if (cmd === 'unmute') {
+      await unmute(ctx.chat.id, target.id);
+      return notice(ctx.chat.id, `🔊 ${who(target)} снова может писать.`);
+    }
+    strikes.reset(k);
+    return notice(ctx.chat.id, `Предупреждения ${who(target)} сброшены.`);
+  });
+
+  // ---------- Проверка сообщений ----------
+
+  async function violation(chatId: number, msg: Message, user: User, reason: string) {
+    await del(chatId, msg.message_id);
+    const n = strikes.add(key(chatId, user.id), now());
+    log('Нарушение', chatId, user.id, reason, `${n}/${config.strikesToBan}`);
+    if (n >= config.strikesToBan) {
+      await bot.api.banChatMember(chatId, user.id).catch(() => {});
+      return notice(chatId, `⛔️ ${who(user)} заблокирован за повторные нарушения (${esc(reason)}).`);
+    }
+    return notice(chatId, `⚠️ ${who(user)}, сообщение удалено: ${esc(reason)}. Предупреждение ${n} из ${config.strikesToBan - 1}, дальше блокировка.`);
+  }
+
+  group.on('message', async ctx => {
+    const msg = ctx.msg;
+    const chatId = ctx.chat.id;
+    if (!guarded(chatId) || msg.is_automatic_forward) return;
+    if (msg.new_chat_members || msg.left_chat_member) return;
+
+    // Сообщение от имени канала
+    if (msg.sender_chat) {
+      if (msg.sender_chat.id === chatId) return; // анонимный админ
+      const uname = ('username' in msg.sender_chat ? msg.sender_chat.username : undefined)?.toLowerCase();
+      if (uname && config.allowedUsernames.includes(uname)) return;
+      await del(chatId, msg.message_id);
+      await bot.api.banChatSenderChat(chatId, msg.sender_chat.id).catch(() => {});
+      return notice(chatId, 'Писать от имени каналов здесь нельзя.');
+    }
+    const user = ctx.from;
+    if (!user || await isAdmin(chatId, user.id)) return;
+    const k = key(chatId, user.id);
+    if (pending.has(k)) return del(chatId, msg.message_id);
+
+    // Флуд
+    if (flood.hit(k, now()) > config.floodMax) {
+      flood.reset(k);
+      await del(chatId, msg.message_id);
+      await mute(chatId, user.id, config.muteMin);
+      return notice(chatId, `🔇 ${who(user)}, слишком много сообщений подряд. Пауза ${config.muteMin} мин.`);
+    }
+
+    const text = msg.text ?? msg.caption ?? '';
+    const entities = (msg.entities ?? msg.caption_entities ?? []) as Entity[];
+
+    // Повторы одного и того же текста
+    if (text.length >= 5 && repeats.hit(`${k}:${fingerprint(text)}`, now()) >= config.repeatMax) {
+      await del(chatId, msg.message_id);
+      await mute(chatId, user.id, config.muteMin);
+      return notice(chatId, `🔇 ${who(user)}, одно и то же сообщение несколько раз. Пауза ${config.muteMin} мин.`);
+    }
+
+    // Пересылка из чужих каналов и групп
+    const origin = msg.forward_origin;
+    if (origin && (origin.type === 'channel' || origin.type === 'chat')) {
+      const c = origin.type === 'channel' ? origin.chat : origin.sender_chat;
+      const uname = ('username' in c ? c.username : undefined)?.toLowerCase();
+      if (c.id !== chatId && !(uname && config.allowedUsernames.includes(uname))) {
+        return violation(chatId, msg, user, 'пересылка из сторонних каналов');
+      }
+    }
+
+    // Ссылки, в т.ч. кнопки под сообщением
+    const urls = extractUrls(text, entities);
+    for (const row of msg.reply_markup?.inline_keyboard ?? []) for (const b of row) if ('url' in b && b.url) urls.push(b.url);
+    if (urls.some(u => !isAllowedUrl(u, config.allowedLinks))) {
+      return violation(chatId, msg, user, 'сторонние ссылки запрещены');
+    }
+
+    // @упоминания чужих каналов и групп
+    for (const m of extractMentions(text, entities)) {
+      if (config.allowedUsernames.includes(m)) continue;
+      if (await isPublicChat(m)) return violation(chatId, msg, user, 'реклама сторонних каналов');
+    }
+
+    // Телефоны и контакты: удаляем, чтобы номер не увидели мошенники. Без предупреждения.
+    if (msg.contact || findPhone(text, entities)) {
+      await del(chatId, msg.message_id);
+      return notice(chatId, `🔒 ${who(user)}, я скрыл сообщение с номером телефона, чтобы его не увидели посторонние. Личные данные лучше отправлять Алии в личные сообщения.`);
+    }
+  });
+
+  bot.catch(err => log('Ошибка обработки', err.error));
+
+  return { bot, pending };
+}
