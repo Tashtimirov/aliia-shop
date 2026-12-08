@@ -40,6 +40,22 @@ export default {
       return text(`Бот не настроен: ${(err as Error).message}`, 500);
     }
     if (url.pathname === '/tg' && req.method === 'POST') return g.handle(req);
+    if (url.pathname === '/status') {
+      // Диагностика: куда Телеграм шлёт обновления и были ли ошибки. Без токена и секретов.
+      try {
+        const [me, info] = await Promise.all([g.bot.api.getMe(), g.bot.api.getWebhookInfo()]);
+        const ok = info.url === `${url.origin}/tg`;
+        return text([
+          `Бот: @${me.username}`,
+          `Вебхук: ${ok ? 'ведёт сюда ✅' : info.url ? 'ведёт в другое место ❌ (откройте /setup)' : 'не подключён ❌ (откройте /setup)'}`,
+          `Типы обновлений: ${(info.allowed_updates ?? ['по умолчанию']).join(', ')}`,
+          `В очереди: ${info.pending_update_count}`,
+          info.last_error_message ? `Последняя ошибка: ${info.last_error_message} (${new Date((info.last_error_date ?? 0) * 1000).toISOString()})` : 'Ошибок доставки нет',
+        ].join('\n'));
+      } catch (err) {
+        return text(`Ошибка: ${((err as { description?: string }).description ?? (err as Error).message).replaceAll(g.token, '***')}`, 500);
+      }
+    }
     if (url.pathname === '/setup') {
       // Подключить бота к этому адресу. Безопасно открывать повторно: вебхук всегда ведёт сюда же.
       try {

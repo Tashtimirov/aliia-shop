@@ -95,6 +95,9 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await bot.api.restrictChatMember(chatId, userId, perms, { use_independent_chat_permissions: true }).catch(() => {});
   }
 
+  // Тип каждого обновления в журнал (без текста сообщений): помогает понять, что доходит до бота
+  bot.use((ctx, next) => { log('update', Object.keys(ctx.update).filter(k => k !== 'update_id').join(',')); return next(); });
+
   // ---------- Личка Алии через Telegram Business ----------
   // Стоит первым: сообщения из лички Алии не должны попасть в обработчики команд и группы.
   // Алия сама подключает бота: Настройки → Telegram Business → Чат-боты. Бот видит только чаты,
@@ -134,6 +137,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const connId = msg?.business_connection_id;
     if (!msg || !connId || !msg.from) return;
     const biz = await getBiz(connId);
+    log('Сообщение в личке', { from: msg.from.id, owner: biz?.ownerId, enabled: biz?.enabled, canDelete: biz?.canDelete });
     if (!biz?.enabled || msg.from.id === biz.ownerId) return; // свои сообщения Алии не проверяем
 
     const text = msg.text ?? msg.caption ?? '';
