@@ -15,6 +15,11 @@ export interface Config {
   repeatWindowMin: number;
   muteMin: number;
   strikesToBan: number;
+  /** ИИ-помощник в личке Алии. Без ключа Claude API помощник выключен */
+  anthropicApiKey?: string;
+  assistantModel?: string;
+  assistantMode: 'off' | 'draft' | 'auto';
+  assistantPauseHours: number;
 }
 
 export const DEFAULT_ALLOWED_LINKS = [
@@ -45,5 +50,9 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     repeatWindowMin: int(env.REPEAT_WINDOW_MIN, 10),
     muteMin: int(env.MUTE_MIN, 60),
     strikesToBan: int(env.STRIKES_TO_BAN, 3),
+    anthropicApiKey: env.ANTHROPIC_API_KEY?.trim() || undefined,
+    assistantModel: env.ASSISTANT_MODEL?.trim() || undefined,
+    assistantMode: (['off', 'draft', 'auto'] as const).find(m => m === env.ASSISTANT_MODE?.trim()) ?? 'draft',
+    assistantPauseHours: int(env.ASSISTANT_PAUSE_HOURS, 12),
   };
 }
