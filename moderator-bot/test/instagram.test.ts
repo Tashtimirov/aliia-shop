@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { test } from 'node:test';
+import type { Think } from '../src/assistant/brain.ts';
+import { clip, parseWebhook, verifyChallenge, verifySignature, type InstagramConfig, type IgMessage } from '../src/instagram.ts';
+import { biz } from './helpers.ts';
+
+const IG: InstagramConfig = { accountId: '1784', token: 'tok', appSecret: 'sec', verifyToken: 'vt', apiBase: 'https://graph.test/v27.0' };
+const CLIENT = '9001';
+
+test('подпись вебхука', async () => {
+  const body = '{"object":"instagram"}';
+  const good = 'sha256=' + createHmac('sha256', 'sec').update(body).digest('hex');
+  assert.ok(await verifySignature(body, good, 'sec'));
+  assert.ok(!await verifySignature(body, good, 'other'));
+  assert.ok(!await verifySignature(body + ' ', good, 'sec'));
+  assert.ok(!await verifySignature(body, null, 'sec'));
+});
+
+test('проверка вебхука Meta (hub.challenge)', () => {
+  const u = (q: string) => new URL('https://x/ig?' + q);
+  assert.equal(verifyChallenge(u('hub.mode=subscribe&hub.verify_token=vt&hub.challenge=42'), 'vt'), '42');
+  assert.equal(verifyChallenge(u('hub.mode=subscribe&hub.verify_token=no&hub.challenge=42'), 'vt'), null);
+});
+
+test('разбор вебхука', () => {
+  const msgs = parseWebhook({ object: 'instagram', entry: [{ id: '1784', messaging: [
+    { sender: { id: CLIENT }, recipient: { id: '1784' }, message: { mid: 'm1', text: 'Привет' } },
+    { sender: { id: '1784' }, recipient: { id: CLIENT }, message: { mid: 'm2', text: 'Здравствуйте', is_echo: true } },
+    { sender: { id: CLIENT }, recipient: { id: '1784' }, message: { mid: 'm3', attachments: [{}] } },
+    { sender: { id: CLIENT }, recipient: { id: '1784' }, read: { mid: 'm1' } },
+  ] }] });
+  assert.deepEqual(msgs.map(m => [m.mid, m.isEcho, m.hasAttachment]), [['m1', false, false], ['m2', true, false], ['m3', false, true]]);
+  assert.deepEqual(parseWebhook({ object: 'page', entry: [] }), []);
+});
+
+test('обрезка до 1000 байт', () => {
+  const long = 'я'.repeat(800); // 1600 байт
+  const c = clip(long, 1000);
+  assert.ok(new TextEncoder().encode(c).length <= 1000);
+  assert.ok(c.endsWith('…'));
+  assert.equal(clip('коротко', 1000), 'коротко');
+});
+
+function igSetup(mode: 'draft' | 'auto') {
+  const sent: any[] = [];
+  const fakeFetch = (async (url: string, init: any) => {
+    sent.push({ url, body: JSON.parse(init.body ?? '{}'), auth: init.headers.authorization });
+    return new Response(JSON.stringify({ recipient_id: CLIENT, message_id: 'out' + sent.length }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const seen: number[] = [];
+  const think: Think = async h => {
+    seen.push(h.length);
+    return /доставк/i.test(h.at(-1)!.text)
+      ? { action: 'reply', reply: 'Доставка 5–15 дней 🙌', reason: 'доставка' }
+      : { action: 'handoff', reply: 'Сейчас посмотрю и напишу 🙌', reason: 'заказ' };
+  };
+  const t = biz({ think, fetch: fakeFetch, config: { assistantMode: mode, instagram: IG } });
+  const dm = (text: string, mid: string): IgMessage => ({ senderId: CLIENT, recipientId: IG.accountId, mid, text, isEcho: false, hasAttachment: false });
+  const echo = (text: string, mid: string): IgMessage => ({ senderId: IG.accountId, recipientId: CLIENT, mid, text, isEcho: true, hasAttachment: false });
+  return { ...t, sent, seen, dm, echo };
+}
+
+test('Instagram: черновик в Telegram, отправка кнопкой в директ', async () => {
+  const t = igSetup('draft');
+  await t.connect({ can_reply: true }); // так бот узнаёт чат Алии для черновиков
+  t.clear();
+  await t.handleInstagram([t.dm('Сколько идёт доставка?', 'm1')]);
+  const card = t.calls.find(c => c.method === 'sendMessage' && /Предлагаю ответить/.test(c.payload.text))!;
+  assert.equal(card.payload.chat_id, t.OWNER_CHAT);
+  assert.match(card.payload.text, /Instagram/);
+  assert.equal(t.sent.length, 0);
+
+  const data = (card.payload.reply_markup.inline_keyboard.flat() as any[]).find(b => b.callback_data.startsWith('as:send:')).callback_data;
+  await t.cb(t.OWNER, data);
+  assert.equal(t.sent.length, 1);
+  assert.equal(t.sent[0].url, 'https://graph.test/v27.0/1784/messages');
+  assert.equal(t.sent[0].auth, 'Bearer tok');
+  assert.deepEqual(t.sent[0].body, { recipient: { id: CLIENT }, message: { text: 'Доставка 5–15 дней 🙌' } });
+
+  // Эхо собственного ответа не ставит помощника на паузу
+  await t.handleInstagram([t.echo('Доставка 5–15 дней 🙌', 'e1')]);
+  await t.handleInstagram([t.dm('А в Казань доставка так же?', 'm2')]);
+  assert.equal(t.seen.length, 2);
+});
+
+test('Instagram: повтор события и вложения без текста игнорируются', async () => {
+  const t = igSetup('draft');
+  await t.connect({ can_reply: true });
+  await t.handleInstagram([t.dm('Сколько доставка?', 'm1')]);
+  await t.handleInstagram([t.dm('Сколько доставка?', 'm1')]);
+  await t.handleInstagram([{ ...t.dm('', 'm3'), hasAttachment: true }]);
+  assert.equal(t.seen.length, 1);
+});
+
+test('Instagram: Алия ответила сама — помощник молчит', async () => {
+  const t = igSetup('auto');
+  await t.connect({ can_reply: true });
+  await t.handleInstagram([t.echo('Привет! Сейчас расскажу', 'e1')]);
+  await t.handleInstagram([t.dm('Сколько доставка?', 'm1')]);
+  assert.equal(t.seen.length, 0);
+  assert.equal(t.sent.length, 0);
+});
+
+test('Instagram: автоответ и вызов Алии', async () => {
+  const t = igSetup('auto');
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.handleInstagram([t.dm('Сколько доставка?', 'm1')]);
+  assert.equal(t.sent.at(-1).body.message.text, 'Доставка 5–15 дней 🙌');
+  await t.handleInstagram([t.dm('Хочу заказать куртку', 'm2')]);
+  assert.match(t.sent.at(-1).body.message.text, /Сейчас посмотрю/);
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /Нужны вы/.test(p.text) && /куртку/.test(p.text)));
+});
+
+test('Instagram: без настроек ничего не делает', async () => {
+  const t = biz({ think: async () => ({ action: 'reply', reply: 'x', reason: '' }) });
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.handleInstagram([{ senderId: CLIENT, recipientId: '1', mid: 'm', text: 'привет', isEcho: false, hasAttachment: false }]);
+  assert.equal(t.calls.length, 0);
+});

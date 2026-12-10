@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type Anthropic from '@anthropic-ai/sdk';
+import { claudeBrain, toMessages, type Decision, type Think, type Turn } from '../src/assistant/brain.ts';
+import { biz } from './helpers.ts';
+
+/** Фейковый «мозг»: на вопросы про доставку отвечает, остальное передаёт Алие */
+function fakeThink() {
+  const seen: Turn[][] = [];
+  const think: Think = async history => {
+    seen.push(history);
+    const q = history.at(-1)!.text;
+    if (/доставк/i.test(q)) return { action: 'reply', reply: 'Доставка 5–15 дней до двери 🙌', reason: 'сроки доставки' };
+    return { action: 'handoff', reply: 'Сейчас посмотрю и напишу 🙌', reason: 'заказ' };
+  };
+  return { think, seen };
+}
+
+const sentAsAliia = (t: ReturnType<typeof biz>, re: RegExp) =>
+  t.did('sendMessage', p => p.business_connection_id === t.CONN && p.chat_id === t.STRANGER && re.test(p.text));
+const callbackData = (t: ReturnType<typeof biz>, prefix: string) => {
+  const card = t.calls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1)!;
+  return (card.payload.reply_markup.inline_keyboard.flat() as { callback_data: string }[]).find(b => b.callback_data.startsWith(prefix))!.callback_data;
+};
+
+test('помощник: черновик ответа Алие, отправка кнопкой от её имени', async () => {
+  const f = fakeThink();
+  const t = biz({ think: f.think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_delete_all_messages: true, can_reply: true });
+  t.clear();
+
+  await t.dm(t.STRANGER, 'Сколько идёт доставка в Москву?');
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /Предлагаю ответить/.test(p.text) && /5–15 дней/.test(p.text)));
+  assert.ok(!sentAsAliia(t, /./), 'в режиме черновиков сам не отправляет');
+
+  await t.cb(t.STRANGER, callbackData(t, 'as:send:')); // кнопку жмёт Алия (кто именно — неважно, кнопка видна только ей)
+  assert.ok(sentAsAliia(t, /5–15 дней/));
+
+  // Сообщение, отправленное ботом от имени Алии, приходит эхом: оно не должно ставить помощника на паузу
+  await t.dm(t.OWNER, 'Доставка 5–15 дней до двери 🙌', { sender_business_bot: { id: 1, is_bot: true, first_name: 'b' } });
+  t.clear();
+  await t.dm(t.STRANGER, 'А доставка в Казань так же?');
+  assert.ok(t.did('sendMessage', p => /Предлагаю ответить/.test(p.text)));
+  assert.deepEqual(f.seen.at(-1)!.map(x => x.role), ['client', 'aliia', 'client'], 'помнит переписку');
+});
+
+test('помощник: «отвечу сама» убирает черновик', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  await t.cb(t.OWNER, callbackData(t, 'as:skip:'));
+  assert.ok(t.did('deleteMessage'));
+  assert.ok(!sentAsAliia(t, /./));
+});
+
+test('помощник: заказ уходит Алие, и помощник замолкает в этом чате', async () => {
+  const f = fakeThink();
+  const t = biz({ think: f.think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.dm(t.STRANGER, 'Хочу заказать вот эту кофту в M');
+  assert.equal(t.calls.filter(c => c.method === 'sendMessage').length, 0, 'в черновиках Алия и так видит сообщение');
+  await t.dm(t.STRANGER, 'А доставка сколько?');
+  assert.equal(f.seen.length, 1, 'после передачи Алие помощник молчит');
+});
+
+test('помощник: если Алия ответила сама, молчит 12 часов', async () => {
+  const f = fakeThink();
+  const t = biz({ think: f.think, config: { assistantMode: 'auto' } });
+  await t.connect({ can_reply: true });
+  await t.dm(t.OWNER, 'Привет! Сейчас всё расскажу');
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  assert.equal(f.seen.length, 0);
+  await t.tick(13 * 3600_000);
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  assert.equal(f.seen.length, 1);
+});
+
+test('помощник: автоответ и вызов Алии', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'auto' } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  assert.ok(sentAsAliia(t, /5–15 дней/));
+  t.clear();
+  await t.dm(t.STRANGER, 'Можно скидку?');
+  assert.ok(sentAsAliia(t, /Сейчас посмотрю/));
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /Нужны вы/.test(p.text) && /скидку/.test(p.text)));
+});
+
+test('помощник: без права «отвечать» в авто-режиме шлёт черновики', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'auto' } });
+  await t.connect({ can_delete_all_messages: true });
+  assert.match(t.lastText(), /Отвечать на сообщения/);
+  t.clear();
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  assert.ok(!sentAsAliia(t, /./));
+  assert.ok(t.did('sendMessage', p => /Предлагаю ответить/.test(p.text)));
+});
+
+test('помощник: режим меняет только Алия', async () => {
+  const f = fakeThink();
+  const t = biz({ think: f.think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.cb(t.STRANGER, 'as:mode:off');
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  assert.equal(f.seen.length, 1, 'чужой не выключил');
+  await t.cb(t.OWNER, 'as:mode:off');
+  await t.dm(400 + 1, 'Сколько доставка?');
+  assert.equal(f.seen.length, 1, 'выключен');
+});
+
+test('помощник: без ключа Claude ничего не делает', async () => {
+  const t = biz();
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  assert.equal(t.calls.length, 0);
+});
+
+test('история в сообщения API', () => {
+  const m = toMessages([
+    { role: 'aliia', text: 'Здравствуйте!' },
+    { role: 'client', text: 'Привет' },
+    { role: 'client', text: 'Сколько доставка?' },
+    { role: 'aliia', text: '5–15 дней' },
+    { role: 'client', text: 'Спасибо' },
+  ], 'Оля');
+  assert.deepEqual(m.map(x => x.role), ['user', 'assistant', 'user']);
+  assert.equal(m[0].content, '[Имя клиента в профиле: Оля]\nПривет\nСколько доставка?');
+});
+
+test('claudeBrain: разбирает ответ, отказ и мусор передаёт Алие', async () => {
+  const replies: any[] = [
+    { stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '{"action":"reply","reply":" Да! ","reason":"r"}' }] },
+    { stop_reason: 'refusal', content: [] },
+    { stop_reason: 'end_turn', content: [{ type: 'text', text: 'не json' }] },
+  ];
+  const requests: any[] = [];
+  const client = { beta: { messages: { create: async (req: any) => { requests.push(req); return replies.shift(); } } } } as unknown as Anthropic;
+  const think = claudeBrain({ apiKey: 'x', client });
+  const h: Turn[] = [{ role: 'client', text: 'Как заказать?' }];
+  assert.deepEqual(await think(h), { action: 'reply', reply: 'Да!', reason: 'r' } satisfies Decision);
+  assert.equal((await think(h)).action, 'handoff');
+  assert.equal((await think(h)).action, 'handoff');
+  assert.equal(requests[0].model, 'claude-opus-5-5');
+  assert.match(requests[0].system[0].text, /База ответов Алии/);
+  assert.equal(requests[0].output_config.format.type, 'json_schema');
+});

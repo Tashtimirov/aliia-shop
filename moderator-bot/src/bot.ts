@@ -3,12 +3,19 @@ import type { ChatPermissions, Message, User } from 'grammy/types';
 import type { Config } from './config.ts';
 import { dmSpamReason, extractMentions, extractUrls, findPhone, fingerprint, isAllowedUrl, type Entity } from './filters.ts';
 import type { GuardStore } from './store.ts';
+import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
+import { claudeBrain, type Think } from './assistant/brain.ts';
+import { sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
   config: Config;
   store: GuardStore;
   now?: () => number;
   log?: (...args: unknown[]) => void;
+  /** ИИ-помощник (в тестах подменяется). По умолчанию Claude, если задан ANTHROPIC_API_KEY */
+  think?: Think;
+  /** fetch для запросов к Instagram (в тестах подменяется) */
+  fetch?: typeof fetch;
 }
 
 const CAPTCHA_EMOJI = ['🍌', '🍎', '🍉', '🍓', '🥥', '🍍', '🥭', '🍋'];
@@ -103,7 +110,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   // Алия сама подключает бота: Настройки → Telegram Business → Чат-боты. Бот видит только чаты,
   // которые она выбрала (лучше «Не-контакты»), удаляет явный спам и пересылает ей, что удалил.
 
-  interface Biz { ownerId: number; ownerChatId: number; canDelete: boolean; enabled: boolean }
+  interface Biz { ownerId: number; ownerChatId: number; canDelete: boolean; canReply?: boolean; enabled: boolean }
   const bizKey = (id: string) => `biz:${id}`;
 
   async function getBiz(id: string): Promise<Biz | null> {
@@ -111,8 +118,10 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (cached) return cached;
     try {
       const c = await bot.api.getBusinessConnection(id);
-      const biz: Biz = { ownerId: c.user.id, ownerChatId: c.user_chat_id, canDelete: !!c.rights?.can_delete_all_messages, enabled: c.is_enabled };
+      const biz: Biz = { ownerId: c.user.id, ownerChatId: c.user_chat_id, canDelete: !!c.rights?.can_delete_all_messages, canReply: !!c.rights?.can_reply, enabled: c.is_enabled };
       await store.set(bizKey(id), biz, now() + DAY_MS);
+      await store.set(`owner:${biz.ownerId}`, 1, now() + 365 * DAY_MS);
+      if (biz.enabled) await store.set('as:ownerchat', biz.ownerChatId, now() + 365 * DAY_MS);
       return biz;
     } catch (err) {
       log('Не удалось получить бизнес-подключение', (err as Error).message);
@@ -122,14 +131,19 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   bot.on('business_connection', async ctx => {
     const c = ctx.businessConnection;
-    const biz: Biz = { ownerId: c.user.id, ownerChatId: c.user_chat_id, canDelete: !!c.rights?.can_delete_all_messages, enabled: c.is_enabled };
+    const biz: Biz = { ownerId: c.user.id, ownerChatId: c.user_chat_id, canDelete: !!c.rights?.can_delete_all_messages, canReply: !!c.rights?.can_reply, enabled: c.is_enabled };
     await store.set(bizKey(c.id), biz, now() + DAY_MS);
+    await store.set(`owner:${biz.ownerId}`, 1, now() + 365 * DAY_MS);
+    if (c.is_enabled) await store.set('as:ownerchat', biz.ownerChatId, now() + 365 * DAY_MS);
     log('Бизнес-подключение', c.user.id, c.is_enabled ? 'включено' : 'выключено', biz.canDelete ? 'может удалять' : 'без права удаления');
     if (!c.is_enabled) return;
     const text = biz.canDelete
       ? '🛡 Я подключён к вашей личке. Буду удалять явный спам от незнакомцев и присылать сюда, что удалил. Обычные сообщения, ссылки на товары и номера телефонов не трогаю.'
       : '⚠️ Я подключён, но без права удалять сообщения. Включите его: Настройки → Telegram Business → Чат-боты → @' + bot.botInfo.username + ' → разрешить «Удалять сообщения».';
     await bot.api.sendMessage(biz.ownerChatId, text).catch(() => {});
+    if (assistant && !biz.canReply) {
+      await bot.api.sendMessage(biz.ownerChatId, '✍️ Чтобы помощник мог отвечать клиентам, разрешите боту «Отвечать на сообщения»: Настройки → Telegram Business → Чат-боты → @' + bot.botInfo.username + '.').catch(() => {});
+    }
   });
 
   bot.on(['business_message', 'edited_business_message'], async ctx => {
@@ -138,7 +152,13 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (!msg || !connId || !msg.from) return;
     const biz = await getBiz(connId);
     log('Сообщение в личке', { from: msg.from.id, owner: biz?.ownerId, enabled: biz?.enabled, canDelete: biz?.canDelete });
-    if (!biz?.enabled || msg.from.id === biz.ownerId) return; // свои сообщения Алии не проверяем
+    if (!biz?.enabled) return;
+    if (msg.from.id === biz.ownerId) { // свои сообщения Алии не проверяем, но помощник должен знать, что она отвечает сама
+      if (assistant && !msg.sender_business_bot && !ctx.editedBusinessMessage) {
+        await assistant.onOwnerMessage(chatKey(connId, msg.chat.id), msg.text ?? msg.caption ?? '');
+      }
+      return;
+    }
 
     const text = msg.text ?? msg.caption ?? '';
     const entities = (msg.entities ?? msg.caption_entities ?? []) as Entity[];
@@ -156,7 +176,10 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
         if (m.endsWith('bot') || await isPublicChat(m)) { reason = 'реклама чужого канала или бота'; break; }
       }
     }
-    if (!reason) return;
+    if (!reason) {
+      if (ctx.businessMessage && !msg.from.is_bot) await assistTelegram(connId, biz, msg);
+      return;
+    }
 
     log('Спам в личке', msg.from.id, reason);
     let deletedOk = false;
@@ -173,6 +196,165 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await bot.api.sendMessage(biz.ownerChatId,
       `${head}\nОт: <a href="tg://user?id=${from.id}">${name}</a>${from.username ? ' @' + esc(from.username) : ''}\nПричина: ${esc(reason)}${body}\n\nЕсли это был клиент, напишите ему сами.`,
       { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }).catch(() => {});
+  });
+
+  // ---------- ИИ-помощник в личке Алии ----------
+  // Отвечает на частые вопросы по базе ответов Алии (src/assistant/knowledge.ts), всё остальное оставляет ей.
+  // Режимы: «черновики» (Алия отправляет ответ кнопкой) и «сам отвечает». Включается командой /assistant.
+
+  const think = deps.think ?? (config.anthropicApiKey ? claudeBrain({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
+  const assistant = think ? createAssistant({ store, think, now, log, defaultMode: config.assistantMode, pauseHours: config.assistantPauseHours }) : null;
+  const chatKey = (connId: string, chatId: number) => `tg:${connId}:${chatId}`;
+  const igKey = (userId: string) => `ig:${userId}`;
+  const ig = config.instagram;
+
+  /** Куда отправлять ответ: личка Telegram через Business или директ Instagram */
+  type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string };
+  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number }
+  const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : igKey(t.userId));
+
+  async function sendTo(t: Target, text: string) {
+    if (t.kind === 'tg') {
+      await bot.api.sendMessage(t.chatId, text, { business_connection_id: t.connId });
+    } else {
+      if (!ig) throw new Error('Instagram не настроен');
+      await store.set(`ig:out:${t.userId}`, text, now() + 10 * 60_000); // чтобы эхо своего ответа не приняли за Алию
+      await sendInstagram(ig, t.userId, text, deps.fetch);
+    }
+    await assistant!.onSent(keyOf(t), text);
+  }
+
+  /** Чат с ботом, куда приходят черновики: личка Алии с ботом (узнаём из Telegram Business) */
+  async function ownerChat(): Promise<number | null> {
+    return (await store.get<number>('as:ownerchat', now())) ?? config.trustedIds[0] ?? null;
+  }
+
+  interface Incoming { target: Target; text: string; firstName?: string; whoHtml: string; canAutoSend: boolean; ownerChatId: number }
+
+  async function assist(m: Incoming) {
+    if (!assistant) return;
+    const ck = keyOf(m.target);
+    const mode = await assistant.getMode();
+    const res = await assistant.onClientMessage(ck, m.text, m.firstName);
+    log('Помощник', { channel: m.target.kind, mode, result: res.kind, why: res.kind === 'skip' ? res.why : undefined });
+    if (res.kind === 'skip') return;
+
+    // Старый черновик для этого чата больше не актуален
+    const old = await store.get<Draft & { id: string }>(`as:last:${ck}`, now());
+    if (old?.cardId) await bot.api.deleteMessage(old.ownerChatId, old.cardId).catch(() => {});
+    await store.del(`as:last:${ck}`);
+
+    const quote = `<blockquote>${esc(m.text.slice(0, 500))}${m.text.length > 500 ? '…' : ''}</blockquote>`;
+
+    if (mode === 'auto' && m.canAutoSend) {
+      if (res.text) await sendTo(m.target, res.text).catch(err => log('Помощник: не отправил', (err as Error).message));
+      if (res.kind === 'handoff') {
+        await bot.api.sendMessage(m.ownerChatId,
+          `🙋 Нужны вы: ${m.whoHtml} — ${esc(res.reason || 'вопрос не из базы')}${quote}\nПомощник в этом чате замолчал на ${config.assistantPauseHours} ч.`,
+          { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }).catch(() => {});
+      }
+      return;
+    }
+    if (res.kind === 'handoff') return; // в режиме черновиков Алия и так видит сообщение у себя
+
+    const id = Math.random().toString(36).slice(2, 10);
+    const draft: Draft = { target: m.target, text: res.text, ownerChatId: m.ownerChatId };
+    try {
+      const card = await bot.api.sendMessage(m.ownerChatId,
+        `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`,
+        { parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+          reply_markup: new InlineKeyboard().text('✅ Отправить', `as:send:${id}`).text('✋ Отвечу сама', `as:skip:${id}`) });
+      draft.cardId = card.message_id;
+    } catch (err) {
+      log('Помощник: не отправил черновик', (err as Error).message);
+      return;
+    }
+    // Instagram разрешает ответить только в течение 24 ч после сообщения клиента
+    const ttl = m.target.kind === 'ig' ? 23 * 3600_000 : DAY_MS;
+    await store.set(`as:d:${id}`, draft, now() + ttl);
+    await store.set(`as:last:${ck}`, { ...draft, id }, now() + ttl);
+  }
+
+  async function assistTelegram(connId: string, biz: Biz, msg: Message) {
+    if (!assistant || msg.chat.type !== 'private') return;
+    const from = msg.from!;
+    const name = esc([from.first_name, from.last_name].filter(Boolean).join(' ') || 'клиент');
+    await assist({
+      target: { kind: 'tg', connId, chatId: msg.chat.id }, text: msg.text ?? msg.caption ?? '', firstName: from.first_name,
+      whoHtml: `<a href="tg://user?id=${from.id}">${name}</a> (Telegram)`, canAutoSend: !!biz.canReply, ownerChatId: biz.ownerChatId,
+    });
+  }
+
+  /** Сообщения директа Instagram из вебхука */
+  async function handleInstagram(messages: IgMessage[]) {
+    if (!assistant || !ig) return;
+    const owner = await ownerChat();
+    for (const m of messages) {
+      if (m.isEcho) {
+        // Сообщение со стороны Алии: её собственное (помощник замолкает) или эхо ответа помощника
+        const ours = await store.get<string>(`ig:out:${m.recipientId}`, now());
+        if (ours !== null && ours.trim() === m.text.trim()) { await store.del(`ig:out:${m.recipientId}`); continue; }
+        await assistant.onOwnerMessage(igKey(m.recipientId), m.text);
+        continue;
+      }
+      if (m.senderId === ig.accountId || !m.text.trim()) continue; // вложения и истории без текста оставляем Алие
+      if (await store.get(`ig:mid:${m.mid}`, now())) continue; // Meta может прислать одно событие дважды
+      await store.set(`ig:mid:${m.mid}`, 1, now() + DAY_MS);
+      if (owner === null) { log('Instagram: не знаю чат Алии для черновиков (подключите бота в Telegram Business)'); continue; }
+      await assist({
+        target: { kind: 'ig', userId: m.senderId }, text: m.text,
+        whoHtml: 'клиент в Instagram (<a href="https://www.instagram.com/direct/inbox/">директ</a>)', canAutoSend: true, ownerChatId: owner,
+      });
+    }
+  }
+
+  bot.callbackQuery(/^as:(send|skip):(\w+)$/, async ctx => {
+    const id = ctx.match[2];
+    const d = await store.get<Draft>(`as:d:${id}`, now());
+    if (!d) {
+      await ctx.answerCallbackQuery({ text: 'Черновик устарел' });
+      return ctx.editMessageReplyMarkup().catch(() => {});
+    }
+    await store.del(`as:d:${id}`);
+    await store.del(`as:last:${keyOf(d.target)}`);
+    if (ctx.match[1] === 'skip') {
+      await ctx.answerCallbackQuery({ text: 'Хорошо, отвечаете сами' });
+      return ctx.deleteMessage().catch(() => {});
+    }
+    try {
+      await sendTo(d.target, d.text);
+      await ctx.answerCallbackQuery({ text: 'Отправлено ✅' });
+      await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text('✅ Отправлено', 'as:noop') }).catch(() => {});
+    } catch (err) {
+      log('Помощник: не отправил', (err as Error).message);
+      const hint = d.target.kind === 'tg' ? 'Разрешите боту «Отвечать на сообщения» в Telegram Business.' : 'Instagram не принял ответ (прошло больше 24 ч или токен устарел).';
+      await ctx.answerCallbackQuery({ text: `Не получилось отправить. ${hint}`, show_alert: true });
+    }
+  });
+  bot.callbackQuery('as:noop', ctx => ctx.answerCallbackQuery());
+
+  const canManage = async (userId: number) => config.trustedIds.includes(userId) || !!(await store.get(`owner:${userId}`, now()));
+
+  function modeCard(mode: Mode) {
+    const kb = new InlineKeyboard();
+    for (const m of MODES) kb.text((m === mode ? '• ' : '') + MODE_TITLES[m].split(':')[0], `as:mode:${m}`).row();
+    return { text: `ИИ-помощник в личке: ${MODE_TITLES[mode]}\n\nОн отвечает только на частые вопросы по вашей базе ответов. Заказы, цены конкретных вещей, торг и всё необычное оставляет вам. Если вы сами написали клиенту, помощник молчит в этом чате ${config.assistantPauseHours} ч.`, kb };
+  }
+
+  bot.chatType('private').command('assistant', async ctx => {
+    if (!await canManage(ctx.from.id)) return;
+    if (!assistant) return ctx.reply('Помощник не настроен: нужен секрет ANTHROPIC_API_KEY в настройках воркера.');
+    const c = modeCard(await assistant.getMode());
+    return ctx.reply(c.text, { reply_markup: c.kb });
+  });
+
+  bot.callbackQuery(/^as:mode:(off|draft|auto)$/, async ctx => {
+    if (!assistant || !await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    const mode = ctx.match[1] as Mode;
+    await assistant.setMode(mode);
+    const c = modeCard(mode);
+    await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
+    return ctx.answerCallbackQuery({ text: 'Готово' });
   });
 
   // ---------- Новые участники: капча, чужие боты ----------
@@ -418,5 +600,5 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   }
 
-  return { bot, runJobs };
+  return { bot, runJobs, handleInstagram };
 }

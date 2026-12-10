@@ -3,7 +3,10 @@ import type { BotCommand, BotCommandScope } from 'grammy/types';
 export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'chat_member', 'my_chat_member', 'business_connection', 'business_message', 'edited_business_message'] as const;
 
 export const COMMANDS: { scope: BotCommandScope; commands: BotCommand[] }[] = [
-  { scope: { type: 'all_private_chats' }, commands: [{ command: 'id', description: 'Узнать свой Telegram id' }] },
+  { scope: { type: 'all_private_chats' }, commands: [
+    { command: 'assistant', description: 'ИИ-помощник в личке: включить или выключить' },
+    { command: 'id', description: 'Узнать свой Telegram id' },
+  ] },
   { scope: { type: 'all_chat_administrators' }, commands: [
     { command: 'ban', description: 'Заблокировать (ответом на сообщение)' },
     { command: 'mute', description: 'Запретить писать, мин (ответом)' },
