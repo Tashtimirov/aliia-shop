@@ -5,10 +5,13 @@ import { createBot } from './bot.ts';
 import { ALLOWED_UPDATES, COMMANDS } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { D1Store, type D1Database } from './d1Store.ts';
+import { parseWebhook, subscribe, verifyChallenge, verifySignature } from './instagram.ts';
+import { PRIVACY_HTML } from './privacy.ts';
 
 export interface Env { DB: D1Database; GUARD_BOT_TOKEN?: string; [key: string]: unknown }
 
-let cached: { token: string; secret: string; bot: ReturnType<typeof createBot>['bot']; runJobs: () => Promise<void>; handle: (r: Request) => Promise<Response> } | null = null;
+type Created = ReturnType<typeof createBot>;
+let cached: { token: string; secret: string; bot: Created['bot']; runJobs: Created['runJobs']; handleInstagram: Created['handleInstagram']; config: ReturnType<typeof loadConfig>; handle: (r: Request) => Promise<Response> } | null = null;
 
 /** Секрет вебхука выводится из токена: чужие запросы на /tg отклоняются, настраивать ничего не нужно */
 async function secretFor(token: string) {
@@ -21,9 +24,10 @@ async function get(env: Env) {
   if (!token) throw new Error('Нет секрета GUARD_BOT_TOKEN в настройках воркера');
   if (cached?.token !== token) {
     const strEnv = Object.fromEntries(Object.entries(env).filter(([, v]) => typeof v === 'string')) as Record<string, string>;
-    const { bot, runJobs } = createBot({ config: loadConfig(strEnv), store: new D1Store(env.DB) });
+    const config = loadConfig(strEnv);
+    const { bot, runJobs, handleInstagram } = createBot({ config, store: new D1Store(env.DB) });
     const secret = await secretFor(token);
-    cached = { token, secret, bot, runJobs, handle: webhookCallback(bot, 'cloudflare-mod', { secretToken: secret }) };
+    cached = { token, secret, bot, runJobs, handleInstagram, config, handle: webhookCallback(bot, 'cloudflare-mod', { secretToken: secret }) };
   }
   return cached;
 }
@@ -31,8 +35,12 @@ async function get(env: Env) {
 const text = (body: string, status = 200) => new Response(body, { status, headers: { 'content-type': 'text/plain; charset=utf-8' } });
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(req.url);
+    // Политика конфиденциальности и удаление данных: ссылки на них требует Meta для публикации приложения
+    if (url.pathname === '/privacy' || url.pathname === '/data-deletion') {
+      return new Response(PRIVACY_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
     let g;
     try {
       g = await get(env);
@@ -40,6 +48,29 @@ export default {
       return text(`Бот не настроен: ${(err as Error).message}`, 500);
     }
     if (url.pathname === '/tg' && req.method === 'POST') return g.handle(req);
+    if (url.pathname === '/ig') {
+      // Вебхук Instagram. Пока нет секретов Instagram, отвечает 404 и ничего не делает.
+      const ig = g.config.instagram;
+      if (!ig) return text('Instagram не настроен', 404);
+      if (req.method === 'GET') {
+        const challenge = verifyChallenge(url, ig.verifyToken);
+        return challenge ? text(challenge) : text('forbidden', 403);
+      }
+      const body = await req.text();
+      if (!await verifySignature(body, req.headers.get('x-hub-signature-256'), ig.appSecret)) return text('bad signature', 403);
+      let json: unknown;
+      try { json = JSON.parse(body); } catch { return text('bad json', 400); }
+      // Meta ждёт ответа быстро, а Claude думает несколько секунд: обрабатываем после ответа
+      const work = g.handleInstagram(parseWebhook(json)).catch(err => console.log('Instagram: ошибка', (err as Error).message));
+      if (ctx) ctx.waitUntil(work); else await work;
+      return text('ok');
+    }
+    if (url.pathname === '/ig/subscribe') {
+      // Подписать аккаунт на сообщения. Защищено тем же verify token, что и вебхук.
+      const ig = g.config.instagram;
+      if (!ig || url.searchParams.get('key') !== ig.verifyToken) return text('forbidden', 403);
+      return text(`Ответ Meta: ${(await subscribe(ig)).replaceAll(ig.token, '***')}`);
+    }
     if (url.pathname === '/status') {
       // Диагностика: куда Телеграм шлёт обновления и были ли ошибки. Без токена и секретов.
       try {

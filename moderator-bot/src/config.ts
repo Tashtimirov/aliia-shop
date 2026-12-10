@@ -1,3 +1,5 @@
+import type { InstagramConfig } from './instagram.ts';
+
 export interface Config {
   token: string;
   /** Группы, которые бот охраняет. Пусто: любая группа, куда его добавили (id пишется в лог) */
@@ -20,6 +22,8 @@ export interface Config {
   assistantModel?: string;
   assistantMode: 'off' | 'draft' | 'auto';
   assistantPauseHours: number;
+  /** Директ Instagram (необязательно): все четыре секрета должны быть заданы */
+  instagram?: InstagramConfig;
 }
 
 export const DEFAULT_ALLOWED_LINKS = [
@@ -54,5 +58,11 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     assistantModel: env.ASSISTANT_MODEL?.trim() || undefined,
     assistantMode: (['off', 'draft', 'auto'] as const).find(m => m === env.ASSISTANT_MODE?.trim()) ?? 'draft',
     assistantPauseHours: int(env.ASSISTANT_PAUSE_HOURS, 12),
+    instagram: env.INSTAGRAM_ACCOUNT_ID?.trim() && env.INSTAGRAM_TOKEN?.trim() && env.META_APP_SECRET?.trim() && env.INSTAGRAM_VERIFY_TOKEN?.trim()
+      ? {
+        accountId: env.INSTAGRAM_ACCOUNT_ID.trim(), token: env.INSTAGRAM_TOKEN.trim(), appSecret: env.META_APP_SECRET.trim(),
+        verifyToken: env.INSTAGRAM_VERIFY_TOKEN.trim(), apiBase: env.META_GRAPH_API?.trim() || 'https://graph.facebook.com/v27.0',
+      }
+      : undefined,
   };
 }
