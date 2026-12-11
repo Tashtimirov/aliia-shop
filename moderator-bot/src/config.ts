@@ -28,6 +28,9 @@ export interface Config {
   /** Заказы через бота: формула цены (курс, комиссия %, минимум ₽) и реквизиты для оплаты */
   orderPricing?: Pricing;
   paymentDetails?: string;
+  /** CRM: реальный курс обмена ₽ за бат (для оценки дохода) и цель дохода в месяц, бат */
+  realRate?: number;
+  goalThb?: number;
 }
 
 export const DEFAULT_ALLOWED_LINKS = [
@@ -74,5 +77,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
       commissionMinRub: int(env.ORDER_COMMISSION_MIN_RUB, DEFAULT_PRICING.commissionMinRub),
     },
     paymentDetails: env.PAYMENT_DETAILS?.trim() || undefined,
+    realRate: Number(env.CRM_REAL_RATE) > 0 ? Number(env.CRM_REAL_RATE) : 2.7,
+    goalThb: int(env.CRM_GOAL_THB, 200_000),
   };
 }
