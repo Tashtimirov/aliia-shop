@@ -77,7 +77,7 @@ function page(title: string, body: string, opts: { tab?: string; back?: string; 
   return new Response(`<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex">
 <meta name="theme-color" content="#1f1f1f"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Алия CRM"><meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Aliiabuyer"><meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="manifest" href="/crm/manifest.webmanifest"><link rel="apple-touch-icon" href="/crm/icon-180.png"><link rel="icon" href="/crm/icon-192.png">
 <title>${esc(title)}</title><style>${CSS}</style></head><body>
 <header>${opts.back ? `<a href="${opts.back}">‹ Назад</a>` : ''}<h1>${esc(title)}</h1></header><main>${body}</main>${nav}
@@ -86,7 +86,7 @@ function page(title: string, body: string, opts: { tab?: string; back?: string; 
 }
 
 const MANIFEST = JSON.stringify({
-  name: 'CRM Алии', short_name: 'Алия CRM', lang: 'ru', start_url: '/crm', scope: '/crm', display: 'standalone',
+  name: 'Aliiabuyer', short_name: 'Aliiabuyer', lang: 'ru', start_url: '/crm', scope: '/crm', display: 'standalone',
   background_color: '#f6f5f2', theme_color: '#1f1f1f', description: 'Заказы и клиенты Aliia Buyer',
   icons: [{ src: '/crm/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: '/crm/icon-512.png', sizes: '512x512', type: 'image/png' },
     { src: '/crm/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }],
@@ -165,7 +165,7 @@ function homePage(list: Order[], d: CrmDeps) {
   for (const o of month) { const c = byClient.get(o.userId) ?? { name: o.name, n: 0, rub: 0 }; c.n++; c.rub += o.rub ?? 0; byClient.set(o.userId, c); }
   const top = [...byClient.entries()].sort((a, b) => b[1].rub - a[1].rub).slice(0, 5);
 
-  return page('CRM Алии', `
+  return page('Aliiabuyer', `
 <div class="card" id="install"><b>Установите приложение</b><div class="muted">iPhone: кнопка «Поделиться» → «На экран Домой». Android: меню ⋮ → «Установить приложение».</div></div>
 <script>if(!matchMedia('(display-mode: standalone)').matches&&!navigator.standalone)document.getElementById('install').style.display='block'</script>
 <h2>Сделать сейчас</h2><div class="grid">${tile('new', 'указать сумму')}${tile('paid_claimed', 'проверить оплату')}${tile('paid', 'выкупить')}${tile('bought', 'отправить')}</div>
@@ -249,7 +249,7 @@ ${by.size ? `<div class="list">${rows}</div>` : '<p class="muted">Пока не�
 }
 
 function loginPage(msg = '', sent = false) {
-  return page('CRM Алии', `${msg ? `<div class="err">${esc(msg)}</div>` : ''}
+  return page('Aliiabuyer', `${msg ? `<div class="err">${esc(msg)}</div>` : ''}
 <div class="card"><b>Вход</b><p class="muted">Бот пришлёт код в Telegram Алие (и тем, кому разрешён доступ).</p>
 <form method="post" action="/crm/code"><button class="${sent ? 'ghost' : ''}">${sent ? 'Прислать код ещё раз' : 'Прислать код в Telegram'}</button></form></div>
 ${sent ? `<div class="card"><form method="post" action="/crm/login"><input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="Код из 6 цифр" required autofocus><div style="height:8px"></div><button>Войти</button></form></div>` : ''}
