@@ -15,7 +15,7 @@ database_name = "aliia-guard"
 [vars]
 # id группы Алии (узнать командой /chatid) и Telegram id Алии и Ильдара (/id), через запятую
 GROUP_IDS = ""
-TRUSTED_IDS = ""
+TRUSTED_IDS = "558904598"
 # ИИ-помощник в личке Алии: draft (черновики, Алия отправляет кнопкой), auto (отвечает сам), off.
 # Это режим по умолчанию, Алия меняет его командой /assistant. Ключ Claude — секрет ANTHROPIC_API_KEY в панели.
 ASSISTANT_MODE = "draft"
