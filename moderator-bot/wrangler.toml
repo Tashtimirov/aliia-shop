@@ -24,6 +24,9 @@ ASSISTANT_MODE = "draft"
 ORDER_THB_RUB = "3.0"
 ORDER_COMMISSION_PCT = "30"
 ORDER_COMMISSION_MIN_RUB = "1300"
+# CRM: реальный курс обмена (для оценки дохода Алии) и цель дохода в месяц, бат
+CRM_REAL_RATE = "2.7"
+CRM_GOAL_THB = "200000"
 
 # Журнал работы бота в панели Cloudflare (бесплатно в пределах лимита Workers Free)
 [observability]
