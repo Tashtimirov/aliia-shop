@@ -8,6 +8,7 @@ import type { InstagramConfig } from '../instagram.ts';
 import type { GuardStore } from '../store.ts';
 import { fetchInsights, listMedia, listStories, type ContentKind, type IgMedia } from './igContent.ts';
 import { baseline, type Review } from './review.ts';
+import type { Plan } from './plan.ts';
 
 export interface ContentItem extends IgMedia {
   metrics: Record<string, number>;
@@ -30,6 +31,8 @@ export interface ContentDeps {
   ownerChat: () => Promise<number | null>;
   /** Разбор публикаций (Claude). Без ключа Claude разборов нет, только статистика */
   review?: Review;
+  /** Контент-план на неделю (Claude), приходит тем же людям, что и разборы */
+  plan?: Plan;
   reviewTo: 'trusted' | 'owner' | 'both' | 'off';
   trustedIds: number[];
 }
@@ -48,6 +51,9 @@ const REVIEW_AFTER = DAY, REVIEW_MAX_AGE = 7 * DAY;
 /** Сторис за день разбираем вечером в 21:00 по Бангкоку (14:00 UTC), пока картинки ещё доступны */
 const STORY_REVIEW_HOUR_UTC = 14;
 const MAX_REVIEWS_PER_RUN = 2;
+/** Контент-план: воскресенье, 18:00 по Бангкоку (11:00 UTC) */
+const PLAN_DAY_UTC = 0, PLAN_HOUR_UTC = 11;
+const bangkokDate = (ms: number) => new Date(ms + 7 * HOUR).toISOString().slice(0, 10);
 
 export const KIND_TITLES: Record<ContentKind, string> = { post: 'Пост', carousel: 'Карусель', reel: 'Рилс', story: 'Сторис' };
 
@@ -119,6 +125,7 @@ export function createContent(d: ContentDeps) {
       await store.set('ct:ids', next.slice(0, MAX_IDS), now() + KEEP);
     }
     await reviewDue();
+    await planDue();
     return fresh;
   }
 
@@ -145,6 +152,37 @@ export function createContent(d: ContentDeps) {
     if (!chatIds) for (const it of list) await store.set(itemKey(it.id), { ...it, reviewedAt: now() }, now() + KEEP);
     return true;
   }
+
+  /** Собрать план и отправить. chatIds — только спросившему (команда /plan) */
+  async function sendPlan(chatIds?: number[]): Promise<boolean> {
+    if (!d.plan) return false;
+    const to = chatIds ?? await recipients();
+    if (!to.length) return false;
+    const month = (await items(120)).filter(it => now() - Date.parse(it.timestamp) < 28 * DAY);
+    const text = await d.plan(month, bangkokDate(now()));
+    if (!text) return false;
+    for (const chat of to) await d.bot.api.sendMessage(chat, `🗓 Контент-план на неделю\n\n${text}`, { link_preview_options: { is_disabled: true } })
+      .catch(err => log('Контент: не отправил план', chat, (err as Error).message));
+    return true;
+  }
+
+  async function planDue() {
+    if (!d.plan || d.reviewTo === 'off') return;
+    const t = new Date(now());
+    if (t.getUTCDay() !== PLAN_DAY_UTC || t.getUTCHours() !== PLAN_HOUR_UTC) return;
+    const key = `ct:plan:${bangkokDate(now())}`;
+    if (await store.get(key, now())) return;
+    await store.set(key, 1, now() + 8 * DAY);
+    try { await sendPlan(); } catch (err) { log('Контент: ошибка плана', (err as Error).message); }
+  }
+
+  d.bot.chatType('private').command('plan', async ctx => {
+    if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
+    if (!d.plan) return ctx.reply('Контент-план не настроен: нужен секрет ANTHROPIC_API_KEY.');
+    await ctx.reply('Собираю план на неделю, это займёт минуту…');
+    try { if (!await sendPlan([ctx.chat.id])) await ctx.reply('Не получилось собрать план, попробуйте позже.'); }
+    catch (err) { await ctx.reply(`Не получилось: ${(err as Error).message}`); }
+  });
 
   async function reviewDue() {
     if (!d.review || d.reviewTo === 'off') return;
