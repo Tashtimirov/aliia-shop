@@ -6,6 +6,7 @@ import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { registerOrders } from './orders/orders.ts';
+import { createContent } from './content/content.ts';
 import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
@@ -514,8 +515,12 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   bot.chatType('private').command('id', ctx => ctx.reply(`Ваш Telegram id: ${ctx.from.id}`));
 
+  // Публикации Instagram со статистикой (src/content/): раз в час, только чтение через официальный API
+  const content = createContent({ bot, store, now, log, ig: config.instagram, fetch: deps.fetch, canManage, ownerChat });
+
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
   registerOrders({ bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails });
+
 
   // ---------- Команды админов в группе ----------
 
@@ -647,11 +652,12 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
         log('Ошибка задачи', job.kind, (err as Error).message);
       }
     }
+    try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();
       await store.cleanup(now());
     }
   }
 
-  return { bot, runJobs, handleInstagram };
+  return { bot, runJobs, handleInstagram, content };
 }
