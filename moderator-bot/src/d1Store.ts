@@ -41,6 +41,17 @@ export class D1Store implements GuardStore {
     await this.init();
     await this.db.prepare('INSERT OR REPLACE INTO kv (k, v, exp) VALUES (?, ?, ?)').bind(key, JSON.stringify(value), expiresAt).run();
   }
+  async getMany<T>(keys: string[], now: number) {
+    await this.init();
+    const out = new Map<string, T>();
+    for (let i = 0; i < keys.length; i += 90) { // у D1 лимит 100 параметров на запрос
+      const part = keys.slice(i, i + 90);
+      const { results } = await this.db.prepare(`SELECT k, v FROM kv WHERE exp > ? AND k IN (${part.map(() => '?').join(',')})`)
+        .bind(now, ...part).all<{ k: string; v: string }>();
+      for (const r of results) out.set(r.k, JSON.parse(r.v) as T);
+    }
+    return out;
+  }
   async del(key: string) {
     await this.init();
     await this.db.prepare('DELETE FROM kv WHERE k = ?').bind(key).run();

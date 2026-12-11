@@ -5,6 +5,7 @@ import { dmSpamReason, extractMentions, extractUrls, findPhone, fingerprint, isA
 import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
+import { registerOrders } from './orders/orders.ts';
 import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
@@ -511,9 +512,10 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   // ---------- Личка ----------
 
-  bot.chatType('private').command('start', ctx => ctx.reply(
-    'Я охраняю группу Алии от спама и мошенников. Заказы и вопросы пишите Алии в личные сообщения.'));
   bot.chatType('private').command('id', ctx => ctx.reply(`Ваш Telegram id: ${ctx.from.id}`));
+
+  // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
+  registerOrders({ bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails });
 
   // ---------- Команды админов в группе ----------
 

@@ -1,4 +1,5 @@
 import type { InstagramConfig } from './instagram.ts';
+import { DEFAULT_PRICING, type Pricing } from './orders/pricing.ts';
 
 export interface Config {
   token: string;
@@ -24,6 +25,9 @@ export interface Config {
   assistantPauseHours: number;
   /** Директ Instagram (необязательно): все четыре секрета должны быть заданы */
   instagram?: InstagramConfig;
+  /** Заказы через бота: формула цены (курс, комиссия %, минимум ₽) и реквизиты для оплаты */
+  orderPricing?: Pricing;
+  paymentDetails?: string;
 }
 
 export const DEFAULT_ALLOWED_LINKS = [
@@ -64,5 +68,11 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
         verifyToken: env.INSTAGRAM_VERIFY_TOKEN.trim(), apiBase: env.META_GRAPH_API?.trim() || 'https://graph.facebook.com/v27.0',
       }
       : undefined,
+    orderPricing: {
+      thbRub: Number(env.ORDER_THB_RUB) > 0 ? Number(env.ORDER_THB_RUB) : DEFAULT_PRICING.thbRub,
+      commissionPct: int(env.ORDER_COMMISSION_PCT, DEFAULT_PRICING.commissionPct),
+      commissionMinRub: int(env.ORDER_COMMISSION_MIN_RUB, DEFAULT_PRICING.commissionMinRub),
+    },
+    paymentDetails: env.PAYMENT_DETAILS?.trim() || undefined,
   };
 }

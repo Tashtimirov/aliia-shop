@@ -7,11 +7,12 @@ import { loadConfig } from './config.ts';
 import { D1Store, type D1Database } from './d1Store.ts';
 import { parseWebhook, subscribe, verifyChallenge, verifySignature } from './instagram.ts';
 import { PRIVACY_HTML } from './privacy.ts';
+import { handleCrm } from './orders/crm.ts';
 
 export interface Env { DB: D1Database; GUARD_BOT_TOKEN?: string; [key: string]: unknown }
 
 type Created = ReturnType<typeof createBot>;
-let cached: { token: string; secret: string; bot: Created['bot']; runJobs: Created['runJobs']; handleInstagram: Created['handleInstagram']; config: ReturnType<typeof loadConfig>; handle: (r: Request) => Promise<Response> } | null = null;
+let cached: { token: string; store: D1Store; origin?: string; secret: string; bot: Created['bot']; runJobs: Created['runJobs']; handleInstagram: Created['handleInstagram']; config: ReturnType<typeof loadConfig>; handle: (r: Request) => Promise<Response> } | null = null;
 
 /** Секрет вебхука выводится из токена: чужие запросы на /tg отклоняются, настраивать ничего не нужно */
 async function secretFor(token: string) {
@@ -25,9 +26,10 @@ async function get(env: Env) {
   if (cached?.token !== token) {
     const strEnv = Object.fromEntries(Object.entries(env).filter(([, v]) => typeof v === 'string')) as Record<string, string>;
     const config = loadConfig(strEnv);
-    const { bot, runJobs, handleInstagram } = createBot({ config, store: new D1Store(env.DB) });
+    const store = new D1Store(env.DB);
+    const { bot, runJobs, handleInstagram } = createBot({ config, store });
     const secret = await secretFor(token);
-    cached = { token, secret, bot, runJobs, handleInstagram, config, handle: webhookCallback(bot, 'cloudflare-mod', { secretToken: secret }) };
+    cached = { token, store, secret, bot, runJobs, handleInstagram, config, handle: webhookCallback(bot, 'cloudflare-mod', { secretToken: secret }) };
   }
   return cached;
 }
@@ -47,7 +49,13 @@ export default {
     } catch (err) {
       return text(`Бот не настроен: ${(err as Error).message}`, 500);
     }
-    if (url.pathname === '/tg' && req.method === 'POST') return g.handle(req);
+    if (url.pathname === '/tg' && req.method === 'POST') {
+      // Запоминаем адрес воркера, чтобы бот мог прислать Алие ссылку на CRM
+      if (g.origin !== url.origin) { g.origin = url.origin; await g.store.set('crm:origin', url.origin, Date.now() + 3650 * 24 * 3600_000); }
+      return g.handle(req);
+    }
+    const crm = await handleCrm(req, url, { store: g.store, now: Date.now, botToken: g.token });
+    if (crm) return crm;
     if (url.pathname === '/ig') {
       // Вебхук Instagram. Пока нет секретов Instagram, отвечает 404 и ничего не делает.
       const ig = g.config.instagram;
