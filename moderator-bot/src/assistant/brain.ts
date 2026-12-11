@@ -53,7 +53,11 @@ export function toMessages(history: Turn[], clientName?: string): Anthropic.Beta
     if (last?.role === role) last.content += '\n' + t.text;
     else out.push({ role, content: t.text });
   }
-  while (out[0]?.role === 'assistant') out.shift(); // первой должна быть реплика клиента
+  // Первой должна быть реплика клиента. Если разговор начала Алия, её сообщения не выбрасываем,
+  // а показываем как контекст внутри первой реплики клиента.
+  let opener = '';
+  while (out[0]?.role === 'assistant') opener += (opener ? '\n' : '') + out.shift()!.content;
+  if (opener && out[0]) out[0].content = `[Перед этим Алия написала клиенту: «${opener}»]\n${out[0].content}`;
   if (clientName && out[0]) out[0].content = `[Имя клиента в профиле: ${clientName}]\n${out[0].content}`;
   return out;
 }

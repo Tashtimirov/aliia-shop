@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
-import type { Think } from '../src/assistant/brain.ts';
+import type { Think, Turn } from '../src/assistant/brain.ts';
 import { clip, parseWebhook, verifyChallenge, verifySignature, type InstagramConfig, type IgMessage } from '../src/instagram.ts';
 import { biz } from './helpers.ts';
 
@@ -44,13 +44,23 @@ test('обрезка до 1000 байт', () => {
 
 function igSetup(mode: 'draft' | 'auto') {
   const sent: any[] = [];
-  const fakeFetch = (async (url: string, init: any) => {
+  const gets: string[] = [];
+  // Переписка, которую «вернёт» Instagram (новые первыми, как в API)
+  const thread: { message: string; from: { id: string } }[] = [];
+  const fakeFetch = (async (url: string, init: any = {}) => {
+    if (!init.method || init.method === 'GET') {
+      gets.push(url);
+      if (url.includes('/conversations')) return new Response(JSON.stringify({ data: [{ messages: { data: thread } }] }), { status: 200 });
+      return new Response(JSON.stringify({ name: 'Алёна Петрова', username: 'alena' }), { status: 200 });
+    }
     sent.push({ url, body: JSON.parse(init.body ?? '{}'), auth: init.headers.authorization });
     return new Response(JSON.stringify({ recipient_id: CLIENT, message_id: 'out' + sent.length }), { status: 200 });
   }) as unknown as typeof fetch;
   const seen: number[] = [];
+  const histories: Turn[][] = [];
   const think: Think = async h => {
     seen.push(h.length);
+    histories.push(h);
     return /доставк/i.test(h.at(-1)!.text)
       ? { action: 'reply', reply: 'Доставка 5–15 дней 🙌', reason: 'доставка' }
       : { action: 'handoff', reply: 'Сейчас посмотрю и напишу 🙌', reason: 'заказ' };
@@ -58,7 +68,7 @@ function igSetup(mode: 'draft' | 'auto') {
   const t = biz({ think, fetch: fakeFetch, config: { assistantMode: mode, instagram: IG } });
   const dm = (text: string, mid: string): IgMessage => ({ senderId: CLIENT, recipientId: IG.accountId, mid, text, isEcho: false, hasAttachment: false });
   const echo = (text: string, mid: string): IgMessage => ({ senderId: IG.accountId, recipientId: CLIENT, mid, text, isEcho: true, hasAttachment: false });
-  return { ...t, sent, seen, dm, echo };
+  return { ...t, sent, seen, histories, thread, gets, dm, echo };
 }
 
 test('Instagram: черновик в Telegram, отправка кнопкой в директ', async () => {
@@ -69,6 +79,7 @@ test('Instagram: черновик в Telegram, отправка кнопкой �
   const card = t.calls.find(c => c.method === 'sendMessage' && /Предлагаю ответить/.test(c.payload.text))!;
   assert.equal(card.payload.chat_id, t.OWNER_CHAT);
   assert.match(card.payload.text, /Instagram/);
+  assert.match(card.payload.text, /@alena \(Алёна Петрова\)/);
   assert.equal(t.sent.length, 0);
 
   const data = (card.payload.reply_markup.inline_keyboard.flat() as any[]).find(b => b.callback_data.startsWith('as:send:')).callback_data;
@@ -111,6 +122,26 @@ test('Instagram: автоответ и вызов Алии', async () => {
   await t.handleInstagram([t.dm('Хочу заказать куртку', 'm2')]);
   assert.match(t.sent.at(-1).body.message.text, /Сейчас посмотрю/);
   assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /Нужны вы/.test(p.text) && /куртку/.test(p.text)));
+});
+
+test('Instagram: помощник видит прошлые сообщения Алии и молчит на смайлик', async () => {
+  const t = igSetup('draft');
+  await t.connect({ can_reply: true });
+  t.clear();
+  // Алия написала первой ещё до включения помощника, клиентка ответила смайликом
+  t.thread.push({ message: '😂', from: { id: CLIENT } }, { message: 'Ваш заказ уже в пути, трек пришлю вечером', from: { id: IG.accountId } });
+  await t.handleInstagram([t.dm('😂', 'm1')]);
+  assert.equal(t.seen.length, 0); // реакция без слов: черновика нет
+  assert.ok(!t.calls.some(c => c.method === 'sendMessage' && /Предлагаю ответить/.test(c.payload.text)));
+
+  t.thread.unshift({ message: 'А доставка в Казань сколько идёт?', from: { id: CLIENT } });
+  await t.handleInstagram([t.dm('А доставка в Казань сколько идёт?', 'm2')]);
+  assert.deepEqual(t.histories[0], [
+    { role: 'aliia', text: 'Ваш заказ уже в пути, трек пришлю вечером' },
+    { role: 'client', text: '😂' },
+    { role: 'client', text: 'А доставка в Казань сколько идёт?' },
+  ]);
+  assert.ok(t.gets.some(u => u.includes('/1784/conversations?platform=instagram&user_id=9001')));
 });
 
 test('Instagram: без настроек ничего не делает', async () => {

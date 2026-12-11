@@ -28,7 +28,7 @@ export interface AssistantDeps {
 }
 
 export type Outcome =
-  | { kind: 'skip'; why: 'off' | 'paused' | 'empty' | 'error' }
+  | { kind: 'skip'; why: 'off' | 'paused' | 'empty' | 'reaction' | 'error' }
   | { kind: 'reply'; text: string; reason: string }
   | { kind: 'handoff'; text: string; reason: string };
 
@@ -65,14 +65,28 @@ export function createAssistant(deps: AssistantDeps) {
     pause,
     async resume(chat: string) { await store.del(pKey(chat)); },
 
-    /** Сообщение клиента: что делать */
-    async onClientMessage(chat: string, text: string, clientName?: string): Promise<Outcome> {
+    /**
+     * Сообщение клиента: что делать.
+     * context — переписка из самого мессенджера (старые первыми, текущее сообщение последним),
+     * если её удалось получить: она точнее, чем то, что помощник успел запомнить сам.
+     */
+    async onClientMessage(chat: string, text: string, clientName?: string, context?: Turn[]): Promise<Outcome> {
       const mode = await getMode();
       const clean = text.trim();
       if (!clean) return { kind: 'skip', why: 'empty' };
-      const turns = await remember(chat, { role: 'client', text: clean.slice(0, 2000) });
+      let turns: Turn[];
+      if (context?.length) {
+        turns = context.map(t => ({ role: t.role, text: t.text.slice(0, 2000) })).slice(-HISTORY_MAX);
+        const last = turns[turns.length - 1];
+        if (!(last?.role === 'client' && last.text === clean.slice(0, 2000))) turns = [...turns, { role: 'client' as const, text: clean.slice(0, 2000) }].slice(-HISTORY_MAX);
+        await store.set(hKey(chat), turns, now() + HISTORY_TTL);
+      } else {
+        turns = await remember(chat, { role: 'client', text: clean.slice(0, 2000) });
+      }
       if (mode === 'off') return { kind: 'skip', why: 'off' };
       if (await isPaused(chat)) return { kind: 'skip', why: 'paused' };
+      // Смайлик, стикер-эмодзи или «+» без слов — это реакция, а не вопрос: отвечать нечего
+      if (isReaction(clean)) return { kind: 'skip', why: 'reaction' };
       let d: Decision;
       try {
         d = await deps.think(turns, clientName);
@@ -99,6 +113,11 @@ export function createAssistant(deps: AssistantDeps) {
       await remember(chat, { role: 'aliia', text });
     },
   };
+}
+
+/** Сообщение без букв и цифр: только эмодзи, знаки, «)))» и т.п. */
+export function isReaction(text: string): boolean {
+  return !/[\p{L}\p{N}]/u.test(text);
 }
 
 export type Assistant = ReturnType<typeof createAssistant>;
