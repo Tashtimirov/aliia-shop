@@ -148,3 +148,52 @@ test('claudeBrain: разбирает ответ, отказ и мусор пе�
   assert.match(requests[0].system[0].text, /База ответов Алии/);
   assert.equal(requests[0].output_config.format.type, 'json_schema');
 });
+
+test('обучение: правки Алии раз в неделю превращаются в предложения для базы, добавляется только одобренное', async () => {
+  const notes: (string[] | undefined)[] = [];
+  const think: Think = async (history, _name, n) => {
+    notes.push(n);
+    return { action: 'reply', reply: 'Доставка 5–15 дней до двери 🙌', reason: 'сроки' };
+  };
+  const got: { edits: any[]; lessons: string[] }[] = [];
+  const suggest = async (edits: any[], lessons: string[]) => {
+    got.push({ edits, lessons });
+    return ['Доставка СДЭКом около 2 недель до пункта выдачи.', 'Москва получает раньше.'];
+  };
+  const t = biz({ think, suggest, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.tick(0); // начало недели
+
+  // 1) Алия правит черновик кнопкой «Править»
+  await t.dm(t.STRANGER, 'Сколько идёт доставка?');
+  await t.cb(t.OWNER, callbackData(t, 'as:edit:'));
+  await t.pm(t.OWNER_CHAT, 'Около 2 недель до пункта СДЭК 🌷');
+  // 2) «Отвечу сама» и ответ своими словами в самом чате
+  await t.dm(t.STRANGER, 'А в Казань доставка?');
+  await t.cb(t.OWNER, callbackData(t, 'as:skip:'));
+  await t.dm(t.OWNER, 'В Казань тоже около 2 недель 🙂');
+
+  await t.tick(24 * 3600_000);
+  assert.equal(got.length, 0, 'раньше недели не предлагает');
+  t.clear();
+  await t.tick(7 * 24 * 3600_000 + 7 * 3600_000); // через неделю, днём по Бангкоку
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0].edits.map(e => e.final), ['Около 2 недель до пункта СДЭК 🌷', 'В Казань тоже около 2 недель 🙂']);
+  assert.equal(got[0].edits[0].q, 'Сколько идёт доставка?');
+  const card = t.calls.find(c => c.method === 'sendMessage' && /предлагаю запомнить/.test(c.payload.text))!;
+  assert.ok(card && card.payload.chat_id === t.OWNER_CHAT);
+
+  await t.tick(60_000);
+  assert.equal(got.length, 1, 'cron не повторяет');
+
+  await t.cb(t.OWNER, (card.payload.reply_markup.inline_keyboard.flat() as any[]).find(b => b.callback_data.endsWith(':0')).callback_data);
+  // помощник на паузе после ответа Алии, поэтому проверяем в новом чате
+  await t.connect({ can_reply: true });
+  await t.bot.handleUpdate({ update_id: 99_999, business_message: { business_connection_id: t.CONN, message_id: 9, date: 0,
+    chat: { id: 777, type: 'private', first_name: 'n' }, from: { id: 777, is_bot: false, first_name: 'N' }, text: 'Сколько доставка?' } } as any);
+  assert.deepEqual(notes.at(-1), ['Доставка СДЭКом около 2 недель до пункта выдачи.'], 'в базу попал только одобренный пункт');
+
+  t.clear();
+  await t.pm(t.OWNER_CHAT, '/lessons', { entities: [{ type: 'bot_command', offset: 0, length: 8 }] });
+  assert.match(t.lastText(), /1\. Доставка СДЭКом/);
+});

@@ -5,6 +5,7 @@ export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', '
 export const COMMANDS: { scope: BotCommandScope; commands: BotCommand[] }[] = [
   { scope: { type: 'all_private_chats' }, commands: [
     { command: 'assistant', description: 'ИИ-помощник в личке: включить или выключить' },
+    { command: 'lessons', description: 'Чему помощник научился по вашим правкам' },
     { command: 'id', description: 'Узнать свой Telegram id' },
   ] },
   { scope: { type: 'all_chat_administrators' }, commands: [
