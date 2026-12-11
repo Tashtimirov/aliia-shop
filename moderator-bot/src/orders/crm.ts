@@ -18,6 +18,8 @@ export interface CrmDeps {
   realRate?: number;
   /** Цель дохода в месяц, бат */
   goalThb?: number;
+  /** Адрес текущей аватарки @aliia.buyer (официальный Instagram API): она становится иконкой приложения */
+  avatarUrl?: () => Promise<string | undefined>;
 }
 
 const DAY = 24 * 3600_000;
@@ -88,7 +90,7 @@ function page(title: string, body: string, opts: { tab?: string; back?: string; 
 const MANIFEST = JSON.stringify({
   name: 'Aliiabuyer', short_name: 'Aliiabuyer', lang: 'ru', start_url: '/crm', scope: '/crm', display: 'standalone',
   background_color: '#f6f5f2', theme_color: '#1f1f1f', description: 'Заказы и клиенты Aliia Buyer',
-  icons: [{ src: '/crm/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: '/crm/icon-512.png', sizes: '512x512', type: 'image/png' },
+  icons: [{ src: '/crm/icon-192.png', sizes: '192x192' }, { src: '/crm/icon-512.png', sizes: '512x512' },
     { src: '/crm/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }],
 });
 
@@ -262,6 +264,38 @@ async function startSession(d: CrmDeps, value: unknown) {
   return new Response(null, { status: 303, headers: { location: '/crm', 'set-cookie': `crm=${sid}; Path=/crm; Max-Age=${SESSION_TTL / 1000}; HttpOnly; Secure; SameSite=Lax` } });
 }
 
+interface Avatar { b64: string; type: string }
+const AVATAR_KEY = 'crm:avatar';
+/**
+ * Аватарка Алии из Instagram для иконки. Ссылки на картинки Instagram временные,
+ * поэтому сами байты храним неделю; если Instagram недоступен, остаётся сумка с буквой A.
+ */
+export async function avatar(d: CrmDeps): Promise<Avatar | null> {
+  if (!d.avatarUrl) return null;
+  const now = d.now();
+  const cached = await d.store.get<Avatar | { none: true }>(AVATAR_KEY, now);
+  if (cached) return 'b64' in cached ? cached : null;
+  let got: Avatar | null = null;
+  try {
+    const src = await d.avatarUrl();
+    if (src) {
+      const res = await (d.fetch ?? fetch)(src);
+      const type = (res.headers.get('content-type') ?? '').split(';')[0].trim();
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (res.ok && type.startsWith('image/') && buf.length > 100 && buf.length < 1_000_000) {
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        got = { b64: btoa(bin), type };
+      }
+    }
+  } catch (err) {
+    console.log('CRM: аватарка не получена', (err as Error).message);
+  }
+  // Неудачу запоминаем на час, чтобы не дёргать Instagram на каждый запрос иконки
+  await d.store.set(AVATAR_KEY, got ?? { none: true }, now + (got ? 7 * DAY : 3600_000));
+  return got;
+}
+
 /** Обрабатывает /crm…; для остальных адресов возвращает null */
 export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Response | null> {
   const path = url.pathname.replace(/\/$/, '') || '/';
@@ -271,9 +305,11 @@ export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Res
   // Файлы приложения доступны без входа: без них телефон не предложит установку
   if (path === '/crm/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
   if (path === '/crm/sw.js') return new Response(SW, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } });
-  if (path === '/crm/icon-180.png') return png(ICON_180);
-  if (path === '/crm/icon-192.png') return png(ICON_192);
-  if (path === '/crm/icon-512.png') return png(ICON_512);
+  if (path === '/crm/icon-180.png' || path === '/crm/icon-192.png' || path === '/crm/icon-512.png') {
+    const av = await avatar(d);
+    if (av) return new Response(Uint8Array.from(atob(av.b64), c => c.charCodeAt(0)), { headers: { 'content-type': av.type, 'cache-control': 'public, max-age=86400' } });
+    return png(path === '/crm/icon-180.png' ? ICON_180 : path === '/crm/icon-192.png' ? ICON_192 : ICON_512);
+  }
 
   if (path === '/crm/code' && req.method === 'POST') {
     if (!d.actions) return loginPage('Бот не подключён');

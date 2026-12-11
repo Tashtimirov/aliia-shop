@@ -114,6 +114,14 @@ export async function fetchProfile(cfg: InstagramConfig, userId: string, f: Fetc
   return await res.json().catch(() => ({})) as { name?: string; username?: string };
 }
 
+/** Адрес аватарки самого аккаунта (@aliia.buyer); только чтение профиля */
+export async function fetchOwnAvatar(cfg: InstagramConfig, f: Fetch = fetch): Promise<string | undefined> {
+  const res = await f(`${cfg.apiBase}/${cfg.accountId}?fields=profile_picture_url`, { headers: { authorization: `Bearer ${cfg.token}` } });
+  if (!res.ok) return undefined;
+  const data = await res.json().catch(() => ({})) as { profile_picture_url?: string };
+  return data.profile_picture_url;
+}
+
 /** Подписать аккаунт на вебхуки сообщений (один раз после получения токена) */
 export async function subscribe(cfg: InstagramConfig, f: Fetch = fetch): Promise<string> {
   const res = await f(`${cfg.apiBase}/${cfg.accountId}/subscribed_apps?subscribed_fields=messages`, {
