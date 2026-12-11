@@ -292,3 +292,28 @@ test('«где посылка»: в карточке заказ клиента �
   await t.cb(t.OWNER, callbackData(t, 'as:trk:'));
   assert.ok(sentAsAliia(t, /Трек-номер: 1234567890\nОтследить: https:\/\/www\.cdek\.ru\/ru\/tracking\?order_id=1234567890/));
 });
+
+test('автоответ: когда черновики уходят без правок, бот один раз предлагает включить его', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  for (let i = 0; i < 20; i++) {
+    await t.dm(t.STRANGER, `Сколько доставка? ${i}`);
+    await t.cb(t.OWNER, callbackData(t, 'as:send:'));
+  }
+  const offers = t.calls.filter(c => c.method === 'sendMessage' && /Хотите, чтобы на такие/.test(c.payload.text));
+  assert.equal(offers.length, 1);
+  assert.match(offers[0].payload.text, /Из последних 20 черновиков вы отправили без правок 20/);
+  await t.cb(t.OWNER, 'as:mode:auto');
+  t.clear();
+  await t.dm(t.STRANGER, 'Доставка в Казань?');
+  assert.ok(sentAsAliia(t, /5–15 дней/), 'теперь отвечает сам');
+});
+
+test('автоответ: не больше 3 в час одному клиенту, дальше черновики', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'auto' } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  for (let i = 0; i < 4; i++) await t.dm(t.STRANGER, `Доставка? ${i}`);
+  assert.equal(t.calls.filter(c => c.method === 'sendMessage' && c.payload.business_connection_id).length, 3);
+  assert.ok(t.did('sendMessage', p => /Предлагаю ответить/.test(p.text)));
+});
