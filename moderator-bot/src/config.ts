@@ -28,6 +28,8 @@ export interface Config {
   /** Заказы через бота: формула цены (курс, комиссия %, минимум ₽) и реквизиты для оплаты */
   orderPricing?: Pricing;
   paymentDetails?: string;
+  /** Кому присылать разборы публикаций: trusted (TRUSTED_IDS, сначала Ильдар), owner (Алия), both, off */
+  contentReviewTo: 'trusted' | 'owner' | 'both' | 'off';
   /** CRM: реальный курс обмена ₽ за бат (для оценки дохода) и цель дохода в месяц, бат */
   realRate?: number;
   goalThb?: number;
@@ -77,6 +79,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
       commissionMinRub: int(env.ORDER_COMMISSION_MIN_RUB, DEFAULT_PRICING.commissionMinRub),
     },
     paymentDetails: env.PAYMENT_DETAILS?.trim() || undefined,
+    contentReviewTo: (['trusted', 'owner', 'both', 'off'] as const).find(m => m === env.CONTENT_REVIEW_TO?.trim()) ?? 'trusted',
     realRate: Number(env.CRM_REAL_RATE) > 0 ? Number(env.CRM_REAL_RATE) : 2.7,
     goalThb: int(env.CRM_GOAL_THB, 200_000),
   };
