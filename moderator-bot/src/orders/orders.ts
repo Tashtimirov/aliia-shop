@@ -1,0 +1,311 @@
+// Заказы через бота: клиент присылает ссылку на товар с любого сайта (Uniqlo, Zara, H&M, Lazada…) или скриншот,
+// пишет размер и цвет, бот собирает корзину и отправляет заказ Алие карточкой. Дальше Алия кнопками ведёт
+// заказ: сумма → оплата → выкуплено → отправлено с треком, а клиент получает сообщение на каждом шаге.
+import { type Bot, type Context, InlineKeyboard } from 'grammy';
+import type { GuardStore } from '../store.ts';
+import { DEFAULT_PRICING, findThb, fmtRub, fmtThb, parseAmount, priceRub, type Pricing } from './pricing.ts';
+
+export interface Item { url?: string; photo?: string; note?: string; thb?: number }
+interface Cart { items: Item[]; awaitingNote?: boolean }
+export type Status = 'new' | 'priced' | 'paid_claimed' | 'paid' | 'bought' | 'shipped' | 'cancelled';
+export interface Order {
+  id: number; userId: number; name: string; username?: string; items: Item[]; status: Status;
+  thb?: number; rub?: number; track?: string; createdAt: number; cardId?: number; cardChat?: number;
+}
+interface Awaiting { kind: 'price' | 'track'; id: number }
+
+export interface OrdersDeps {
+  bot: Bot<Context>;
+  store: GuardStore;
+  now: () => number;
+  log: (...a: unknown[]) => void;
+  /** Куда слать карточки заказов (личка Алии с ботом) */
+  ownerChat: () => Promise<number | null>;
+  /** Может ли человек вести заказы (Алия, Ильдар) */
+  canManage: (userId: number) => Promise<boolean>;
+  pricing?: Pricing;
+  /** Реквизиты для оплаты, если заданы: бот покажет их вместе с суммой */
+  paymentDetails?: string;
+}
+
+const DAY = 24 * 3600_000;
+const ORDER_TTL = 400 * DAY, CART_TTL = 7 * DAY, AWAIT_TTL = DAY;
+const MAX_ITEMS = 30;
+const URL_RE = /https?:\/\/[^\s<>"']+/gi;
+
+export const STATUS_TITLES: Record<Status, string> = {
+  new: '🆕 ждёт проверки', priced: '💰 сумма отправлена', paid_claimed: '💳 клиент отметил оплату', paid: '✅ оплачен',
+  bought: '🛍 выкуплен', shipped: '📦 отправлен', cancelled: '❌ отменён',
+};
+
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const site = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return 'ссылка'; } };
+
+function itemLine(it: Item, i: number) {
+  const what = it.url ? `<a href="${esc(it.url)}">${esc(site(it.url))}</a>` : it.photo ? 'товар со скриншота' : 'товар';
+  const parts = [it.note && esc(it.note), it.thb && fmtThb(it.thb)].filter(Boolean);
+  return `${i + 1}. ${what}${parts.length ? ` — ${parts.join(', ')}` : ''}`;
+}
+
+export function registerOrders(d: OrdersDeps) {
+  const { bot, store, now, log } = d;
+  const pricing = d.pricing ?? DEFAULT_PRICING;
+  const priv = bot.chatType('private');
+
+  const getCart = async (uid: number) => (await store.get<Cart>(`ord:cart:${uid}`, now())) ?? { items: [] };
+  const saveCart = (uid: number, c: Cart) => store.set(`ord:cart:${uid}`, c, now() + CART_TTL);
+  const getOrder = (id: number) => store.get<Order>(`ord:${id}`, now());
+  const saveOrder = (o: Order) => store.set(`ord:${o.id}`, o, now() + ORDER_TTL);
+
+  async function openIds(): Promise<number[]> { return (await store.get<number[]>('ord:open', now())) ?? []; }
+  async function setOpen(id: number, open: boolean) {
+    const ids = (await openIds()).filter(x => x !== id);
+    if (open) ids.push(id);
+    await store.set('ord:open', ids, now() + ORDER_TTL);
+  }
+
+  // ---------- Клиент ----------
+
+  const HELLO = 'Здравствуйте! Я принимаю заказы для Алии 🛍\n\n'
+    + 'Пришлите ссылку на товар с любого сайта (Uniqlo, Zara, H&M, Lazada и другие) или скриншот, '
+    + 'потом напишите размер, цвет и количество. Можно несколько товаров подряд.\n\n'
+    + 'Алия проверит наличие и пришлёт точную сумму. С вопросами пишите Алии в личные сообщения.';
+
+  function cartView(c: Cart) {
+    const lines = c.items.map(itemLine);
+    const known = c.items.every(i => i.thb);
+    const total = c.items.reduce((s, i) => s + (i.thb ?? 0), 0);
+    const est = known && total
+      ? `\n\nПримерно <b>${fmtRub(priceRub(total, pricing))}</b> без доставки. Точную сумму подтвердит Алия.`
+      : '\n\nСумму посчитает Алия, когда проверит наличие.';
+    const kb = new InlineKeyboard().text('✅ Отправить Алие', 'ord:submit').row().text('🗑 Очистить', 'ord:clear');
+    return { text: `<b>Ваш заказ</b>\n\n${lines.join('\n')}${est}\n\nЕщё товар? Просто пришлите следующую ссылку или скриншот.`, kb };
+  }
+
+  async function showCart(ctx: Context, c: Cart) {
+    const v = cartView(c);
+    await ctx.reply(v.text, { parse_mode: 'HTML', reply_markup: v.kb, link_preview_options: { is_disabled: true } });
+  }
+
+  const ASK_NOTE = 'Напишите размер, цвет и количество. Если видите цену на сайте, добавьте её в батах, например: «M, чёрный, 1 шт, 990 бат».';
+
+  async function addItems(ctx: Context, uid: number, items: Item[]) {
+    const c = await getCart(uid);
+    if (c.items.length + items.length > MAX_ITEMS) return ctx.reply(`В одном заказе можно до ${MAX_ITEMS} товаров. Отправьте этот заказ Алие и начните новый.`);
+    c.items.push(...items);
+    const needNote = items.some(i => !i.note);
+    c.awaitingNote = needNote;
+    await saveCart(uid, c);
+    if (needNote) return ctx.reply(ASK_NOTE);
+    return showCart(ctx, c);
+  }
+
+  priv.command(['start', 'order'], async ctx => {
+    if (await d.canManage(ctx.from.id)) {
+      return ctx.reply(HELLO + '\n\nВам, как администратору, сюда приходят карточки заказов. Список открытых: /orders');
+    }
+    return ctx.reply(HELLO);
+  });
+
+  priv.on('message:photo', async ctx => {
+    const photo = ctx.msg.photo.at(-1)!.file_id;
+    const caption = ctx.msg.caption?.trim() ?? '';
+    const url = caption.match(URL_RE)?.[0];
+    const note = caption.replace(URL_RE, '').trim() || undefined;
+    await addItems(ctx, ctx.from.id, [{ photo, url, note, thb: note ? findThb(note) ?? undefined : undefined }]);
+  });
+
+  priv.on('message:text', async (ctx, next) => {
+    const text = ctx.msg.text.trim();
+    if (text.startsWith('/')) return next();
+    const chatId = ctx.chat.id;
+
+    // Алия отвечает на «укажите сумму» или «трек-номер»
+    const wait = await store.get<Awaiting>(`ord:await:${chatId}`, now());
+    if (wait && await d.canManage(ctx.from.id)) return onAdminReply(ctx, wait, text);
+
+    const uid = ctx.from.id;
+    const urls = text.match(URL_RE) ?? [];
+    if (urls.length) {
+      const note = text.replace(URL_RE, '').trim() || undefined;
+      const thb = note ? findThb(note) ?? undefined : undefined;
+      // Несколько ссылок в одном сообщении: общая подпись относится к каждой
+      return addItems(ctx, uid, urls.map(url => ({ url, note, thb: urls.length === 1 ? thb : undefined })));
+    }
+    const c = await getCart(uid);
+    if (c.items.length && (c.awaitingNote || text.length <= 200)) {
+      const last = c.items.at(-1)!;
+      last.note = last.note ? `${last.note}; ${text}` : text;
+      last.thb = findThb(last.note) ?? last.thb;
+      c.awaitingNote = false;
+      await saveCart(uid, c);
+      return showCart(ctx, c);
+    }
+    return next();
+  });
+
+  bot.callbackQuery('ord:clear', async ctx => {
+    await store.del(`ord:cart:${ctx.from.id}`);
+    await ctx.answerCallbackQuery({ text: 'Корзина очищена' });
+    await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+    await ctx.reply('Корзина пуста. Пришлите ссылку или скриншот, чтобы начать новый заказ.');
+  });
+
+  bot.callbackQuery('ord:submit', async ctx => {
+    const from = ctx.from;
+    const c = await getCart(from.id);
+    if (!c.items.length) return ctx.answerCallbackQuery({ text: 'Корзина пуста' });
+    const id = ((await store.get<number>('ord:seq', now())) ?? 0) + 1;
+    await store.set('ord:seq', id, now() + 10 * 365 * DAY);
+    const order: Order = {
+      id, userId: from.id, name: [from.first_name, from.last_name].filter(Boolean).join(' ') || 'Клиент',
+      username: from.username, items: c.items, status: 'new', createdAt: now(),
+    };
+    await saveOrder(order);
+    await setOpen(id, true);
+    await store.del(`ord:cart:${from.id}`);
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+    await ctx.reply(`Заказ №${id} отправлен Алие ✅\nОна проверит наличие и пришлёт сюда точную сумму.`);
+    await sendCard(order);
+  });
+
+  bot.callbackQuery(/^ord:paidclaim:(\d+)$/, async ctx => {
+    const o = await getOrder(Number(ctx.match[1]));
+    if (!o || o.userId !== ctx.from.id) return ctx.answerCallbackQuery({ text: 'Заказ не найден' });
+    if (o.status !== 'priced') return ctx.answerCallbackQuery({ text: 'Уже отмечено' });
+    o.status = 'paid_claimed';
+    await saveOrder(o);
+    await ctx.answerCallbackQuery({ text: 'Спасибо! Алия проверит оплату' });
+    await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+    await ctx.reply(`Спасибо! Алия проверит оплату заказа №${o.id} и напишет, когда выкупит.`);
+    await updateCard(o, `💳 Клиент отметил оплату заказа №${o.id}. Проверьте поступление.`);
+  });
+
+  // ---------- Алия ----------
+
+  function cardText(o: Order) {
+    const who = `<a href="tg://user?id=${o.userId}">${esc(o.name)}</a>${o.username ? ` (@${esc(o.username)})` : ''}`;
+    const sum = o.rub ? `\nСумма: <b>${fmtRub(o.rub)}</b>${o.thb ? ` (${fmtThb(o.thb)} по сайту)` : ''}` : '';
+    const track = o.track ? `\nТрек: <code>${esc(o.track)}</code>` : '';
+    return `<b>Заказ №${o.id}</b> · ${STATUS_TITLES[o.status]}\nКлиент: ${who}\n\n${o.items.map(itemLine).join('\n')}${sum}${track}`;
+  }
+
+  function cardKb(o: Order) {
+    const kb = new InlineKeyboard();
+    if (o.status === 'new') kb.text('💰 Указать сумму', `ord:price:${o.id}`).text('❌ Нет в наличии', `ord:na:${o.id}`);
+    if (o.status === 'priced' || o.status === 'paid_claimed') kb.text('✅ Оплата получена', `ord:paid:${o.id}`).row().text('✏️ Другая сумма', `ord:price:${o.id}`).text('❌ Отменить', `ord:cancel:${o.id}`);
+    if (o.status === 'paid') kb.text('🛍 Выкуплено', `ord:bought:${o.id}`).text('❌ Отменить', `ord:cancel:${o.id}`);
+    if (o.status === 'bought') kb.text('📦 Отправлено', `ord:ship:${o.id}`);
+    return kb;
+  }
+
+  async function sendCard(o: Order) {
+    const chat = await d.ownerChat();
+    if (!chat) { log('Заказы: некуда отправить карточку, Алия ещё не подключена', o.id); return; }
+    for (const [i, it] of o.items.entries()) {
+      if (it.photo) await bot.api.sendPhoto(chat, it.photo, { caption: `Заказ №${o.id}, товар ${i + 1}` }).catch(err => log('Заказы: фото', (err as Error).message));
+    }
+    const card = await bot.api.sendMessage(chat, cardText(o), { parse_mode: 'HTML', reply_markup: cardKb(o), link_preview_options: { is_disabled: true } });
+    o.cardId = card.message_id;
+    o.cardChat = chat;
+    await saveOrder(o);
+  }
+
+  /** Обновить карточку у Алии; note — короткое уведомление отдельным сообщением, чтобы она его заметила */
+  async function updateCard(o: Order, note?: string) {
+    if (o.cardId && o.cardChat) {
+      await bot.api.editMessageText(o.cardChat, o.cardId, cardText(o), { parse_mode: 'HTML', reply_markup: cardKb(o), link_preview_options: { is_disabled: true } })
+        .catch(() => {});
+    }
+    if (note && o.cardChat) await bot.api.sendMessage(o.cardChat, note, { reply_parameters: o.cardId ? { message_id: o.cardId, allow_sending_without_reply: true } : undefined }).catch(() => {});
+  }
+
+  const toClient = (o: Order, text: string, kb?: InlineKeyboard) =>
+    bot.api.sendMessage(o.userId, text, { parse_mode: 'HTML', reply_markup: kb, link_preview_options: { is_disabled: true } })
+      .catch(err => log('Заказы: клиенту не доставлено', o.id, (err as Error).message));
+
+  async function adminOrder(ctx: Context & { match: RegExpMatchArray | string | undefined }) {
+    if (!ctx.from || !await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) {
+      await ctx.answerCallbackQuery({ text: 'Это кнопка для Алии' });
+      return null;
+    }
+    const o = await getOrder(Number((ctx.match as RegExpMatchArray)[1]));
+    if (!o) { await ctx.answerCallbackQuery({ text: 'Заказ не найден' }); return null; }
+    return o;
+  }
+
+  async function ask(ctx: Context, o: Order, kind: Awaiting['kind'], prompt: string) {
+    const chat = ctx.chat!.id;
+    await store.set(`ord:await:${chat}`, { kind, id: o.id } satisfies Awaiting, now() + AWAIT_TTL);
+    await ctx.answerCallbackQuery();
+    await ctx.reply(prompt, { reply_markup: { force_reply: true, input_field_placeholder: kind === 'price' ? 'например 1490' : 'трек-номер' } });
+  }
+
+  bot.callbackQuery(/^ord:price:(\d+)$/, async ctx => {
+    const o = await adminOrder(ctx);
+    if (o) await ask(ctx, o, 'price', `Заказ №${o.id}: напишите сумму по сайту в батах за весь заказ, например «1490». Бот сам посчитает рубли (× ${(pricing.thbRub * (1 + pricing.commissionPct / 100)).toFixed(1).replace('.', ',')}). Можно сразу в рублях: «5800 ₽».`);
+  });
+
+  bot.callbackQuery(/^ord:ship:(\d+)$/, async ctx => {
+    const o = await adminOrder(ctx);
+    if (o) await ask(ctx, o, 'track', `Заказ №${o.id}: пришлите трек-номер посылки.`);
+  });
+
+  async function onAdminReply(ctx: Context, w: Awaiting, text: string) {
+    const o = await getOrder(w.id);
+    const chat = ctx.chat!.id;
+    if (!o) { await store.del(`ord:await:${chat}`); return ctx.reply('Заказ не найден.'); }
+    if (w.kind === 'price') {
+      const a = parseAmount(text);
+      if (!a) return ctx.reply('Не понял сумму. Напишите число в батах, например «1490», или в рублях: «5800 ₽».');
+      await store.del(`ord:await:${chat}`);
+      o.thb = a.thb;
+      o.rub = a.rub ?? priceRub(a.thb!, pricing);
+      o.status = 'priced';
+      await saveOrder(o);
+      const pay = d.paymentDetails ? `\n\nОплата:\n${esc(d.paymentDetails)}` : '\n\nРеквизиты для оплаты пришлёт Алия.';
+      await toClient(o, `Алия проверила заказ №${o.id} ✅\n\nСумма: <b>${fmtRub(o.rub)}</b> без доставки.\n`
+        + `Заказ оформляется по 100% предоплате. Доставка считается по весу и оплачивается после получения трек-номера.${pay}`,
+      new InlineKeyboard().text('✅ Я оплатил(а)', `ord:paidclaim:${o.id}`));
+      await updateCard(o);
+      return ctx.reply(`Клиенту отправлена сумма ${fmtRub(o.rub)} по заказу №${o.id}.`);
+    }
+    await store.del(`ord:await:${chat}`);
+    o.track = text.slice(0, 100);
+    o.status = 'shipped';
+    await saveOrder(o);
+    await setOpen(o.id, false);
+    const cdek = /^\d{8,14}$/.test(o.track) ? `\nОтследить: https://www.cdek.ru/ru/tracking?order_id=${o.track}` : '';
+    await toClient(o, `Заказ №${o.id} отправлен 📦\nТрек-номер: <code>${esc(o.track)}</code>${cdek}\n\nСпасибо, что заказываете у Алии ❤️`);
+    await updateCard(o);
+    return ctx.reply(`Трек отправлен клиенту, заказ №${o.id} закрыт.`);
+  }
+
+  const step = (status: Status, clientText: (o: Order) => string, close = false) => async (ctx: Context & { match: RegExpMatchArray | string | undefined }) => {
+    const o = await adminOrder(ctx);
+    if (!o) return;
+    o.status = status;
+    await saveOrder(o);
+    if (close) await setOpen(o.id, false);
+    await ctx.answerCallbackQuery({ text: STATUS_TITLES[status] });
+    await toClient(o, clientText(o));
+    await updateCard(o);
+  };
+
+  bot.callbackQuery(/^ord:paid:(\d+)$/, step('paid', o => `Оплата заказа №${o.id} получена ✅ Алия выкупает товары.`));
+  bot.callbackQuery(/^ord:bought:(\d+)$/, step('bought', o => `Заказ №${o.id} выкуплен 🛍 Скоро отправим и пришлём трек-номер.`));
+  bot.callbackQuery(/^ord:na:(\d+)$/, step('cancelled', o => `К сожалению, товаров из заказа №${o.id} сейчас нет в наличии 😔 Напишите Алии, она подскажет замену.`, true));
+  bot.callbackQuery(/^ord:cancel:(\d+)$/, step('cancelled', o => `Заказ №${o.id} отменён. Если это ошибка, напишите Алии.`, true));
+
+  priv.command('orders', async ctx => {
+    if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
+    const list: Order[] = [];
+    for (const id of await openIds()) { const o = await getOrder(id); if (o) list.push(o); }
+    if (!list.length) return ctx.reply('Открытых заказов нет.');
+    return ctx.reply(list.map(o => `№${o.id} · ${STATUS_TITLES[o.status]} · ${esc(o.name)}${o.rub ? ` · ${fmtRub(o.rub)}` : ''}`).join('\n'), { parse_mode: 'HTML' });
+  });
+
+  return { getOrder, sendCard };
+}
+
