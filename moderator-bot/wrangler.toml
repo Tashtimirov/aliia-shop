@@ -19,6 +19,11 @@ TRUSTED_IDS = ""
 # ИИ-помощник в личке Алии: draft (черновики, Алия отправляет кнопкой), auto (отвечает сам), off.
 # Это режим по умолчанию, Алия меняет его командой /assistant. Ключ Claude — секрет ANTHROPIC_API_KEY в панели.
 ASSISTANT_MODE = "draft"
+# Заказы через бота: цена клиенту = баты × ORDER_THB_RUB + ORDER_COMMISSION_PCT % (не меньше ORDER_COMMISSION_MIN_RUB ₽).
+# 3,0 + 30 % = «курс с комиссией 3,9», как Алия считает с осени 2026. Реквизиты оплаты можно задать в PAYMENT_DETAILS.
+ORDER_THB_RUB = "3.0"
+ORDER_COMMISSION_PCT = "30"
+ORDER_COMMISSION_MIN_RUB = "1300"
 
 # Журнал работы бота в панели Cloudflare (бесплатно в пределах лимита Workers Free)
 [observability]
