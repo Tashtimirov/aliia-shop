@@ -16,6 +16,9 @@ export interface IgMedia {
   timestamp: string;
   likes?: number;
   comments?: number;
+  /** Картинка (у видео обложка): для разбора Claude. Ссылки Meta временные */
+  mediaUrl?: string;
+  thumbnailUrl?: string;
 }
 
 /** Метрики по типам (справочник Meta «Instagram Media Insights», v27). impressions устарел, вместо него views */
@@ -28,7 +31,7 @@ export const METRICS: Record<ContentKind, string[]> = {
 
 interface RawMedia {
   id?: string; caption?: string; media_type?: string; media_product_type?: string;
-  permalink?: string; timestamp?: string; like_count?: number; comments_count?: number;
+  permalink?: string; timestamp?: string; like_count?: number; comments_count?: number; media_url?: string; thumbnail_url?: string;
 }
 
 export function kindOf(m: RawMedia): ContentKind {
@@ -38,7 +41,7 @@ export function kindOf(m: RawMedia): ContentKind {
   return 'post';
 }
 
-const FIELDS = 'id,caption,media_type,media_product_type,permalink,timestamp,like_count,comments_count';
+const FIELDS = 'id,caption,media_type,media_product_type,permalink,timestamp,like_count,comments_count,media_url,thumbnail_url';
 
 async function getJson<T>(url: string, cfg: InstagramConfig, f: Fetch): Promise<T> {
   const res = await f(url, { headers: { authorization: `Bearer ${cfg.token}` } });
@@ -56,6 +59,7 @@ function toMedia(m: RawMedia): IgMedia | null {
   return {
     id: m.id, kind: kindOf(m), caption: (m.caption ?? '').trim(), permalink: m.permalink, timestamp: m.timestamp,
     likes: m.like_count, comments: m.comments_count,
+    mediaUrl: m.media_type === 'VIDEO' ? undefined : m.media_url, thumbnailUrl: m.thumbnail_url,
   };
 }
 

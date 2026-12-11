@@ -95,3 +95,37 @@ test('ошибка доступа видна в /content, посторонним
   await t.pm(555, '/content', CMD);
   assert.equal(t.calls.length, 0);
 });
+
+test('разборы: пост через сутки, сторис вечером одним сообщением, только Ильдару', async () => {
+  const g = graph();
+  const ILDAR = 777;
+  const seen: string[][] = [];
+  const review = async (items: { id: string }[]) => { seen.push(items.map(i => i.id)); return 'Хорошо зашло, добавь цену в рублях 🙌'; };
+  const t = setup({ fetch: g.f, review, config: { trustedIds: [ILDAR], instagram: IG } });
+  await t.tick(1000);
+  assert.equal(seen.length, 0, 'сразу после выхода не разбирает');
+
+  // Часы идут: в 21:00 по Бангкоку приходит разбор сторис за день
+  for (let h = 0; h < 17; h++) await t.tick(3600_000);
+  assert.deepEqual(seen, [['s1']]);
+  assert.ok(t.did('sendMessage', p => p.chat_id === ILDAR && /Разбор сторис за день/.test(p.text)));
+  assert.ok(!t.did('sendMessage', p => p.chat_id !== ILDAR && /Разбор/.test(p.text)), 'Алие не приходит');
+
+  // Через сутки после выхода — пост и рилс, каждый отдельно и один раз
+  for (let h = 0; h < 10; h++) await t.tick(3600_000);
+  assert.deepEqual(seen.slice(1).map(x => x[0]).sort(), ['p1', 'r1']);
+  assert.ok(t.did('sendMessage', p => p.chat_id === ILDAR && /Разбор: рилс «Распаковка/.test(p.text) && /цену в рублях/.test(p.text)));
+  for (let h = 0; h < 5; h++) await t.tick(3600_000);
+  assert.equal(seen.length, 3, 'повторно не разбирает');
+});
+
+test('«/content разбор» разбирает последнюю публикацию сразу и только спросившему', async () => {
+  const g = graph();
+  const seen: string[] = [];
+  const review = async (items: { id: string }[]) => { seen.push(items[0].id); return 'Совет'; };
+  const t = setup({ fetch: g.f, review, config: { trustedIds: [ALIIA], instagram: IG, contentReviewTo: 'off' } });
+  await t.tick(1000);
+  await t.pm(ALIIA, '/content разбор', CMD);
+  assert.equal(seen.length, 1);
+  assert.match(t.lastText(), /Совет/);
+});

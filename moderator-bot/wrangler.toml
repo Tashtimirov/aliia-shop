@@ -24,6 +24,9 @@ ASSISTANT_MODE = "draft"
 ORDER_THB_RUB = "3.0"
 ORDER_COMMISSION_PCT = "30"
 ORDER_COMMISSION_MIN_RUB = "1300"
+# Разборы постов и сторис Instagram (нужен ANTHROPIC_API_KEY): trusted — людям из TRUSTED_IDS (первую неделю Ильдару),
+# owner — Алие, both — всем, off — не присылать. Статистика (/content) собирается в любом случае.
+CONTENT_REVIEW_TO = "trusted"
 
 # Журнал работы бота в панели Cloudflare (бесплатно в пределах лимита Workers Free)
 [observability]

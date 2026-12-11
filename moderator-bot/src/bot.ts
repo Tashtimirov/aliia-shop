@@ -7,6 +7,7 @@ import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assi
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { registerOrders } from './orders/orders.ts';
 import { createContent } from './content/content.ts';
+import { claudeReview, type Review } from './content/review.ts';
 import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
@@ -16,6 +17,8 @@ export interface Deps {
   log?: (...args: unknown[]) => void;
   /** ИИ-помощник (в тестах подменяется). По умолчанию Claude, если задан ANTHROPIC_API_KEY */
   think?: Think;
+  /** Разбор публикаций Instagram (в тестах подменяется). По умолчанию Claude */
+  review?: Review;
   /** fetch для запросов к Instagram (в тестах подменяется) */
   fetch?: typeof fetch;
 }
@@ -516,7 +519,9 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   bot.chatType('private').command('id', ctx => ctx.reply(`Ваш Telegram id: ${ctx.from.id}`));
 
   // Публикации Instagram со статистикой (src/content/): раз в час, только чтение через официальный API
-  const content = createContent({ bot, store, now, log, ig: config.instagram, fetch: deps.fetch, canManage, ownerChat });
+  const review = deps.review ?? (config.anthropicApiKey ? claudeReview({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
+  const content = createContent({ bot, store, now, log, ig: config.instagram, fetch: deps.fetch, canManage, ownerChat,
+    review, reviewTo: config.contentReviewTo, trustedIds: config.trustedIds });
 
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
   registerOrders({ bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails });
