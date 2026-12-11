@@ -4,8 +4,8 @@ import type { Config } from './config.ts';
 import { dmSpamReason, extractMentions, extractUrls, findPhone, fingerprint, isAllowedUrl, type Entity } from './filters.ts';
 import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
-import { claudeBrain, type Think } from './assistant/brain.ts';
-import { sendText as sendInstagram, type IgMessage } from './instagram.ts';
+import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
+import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
   config: Config;
@@ -229,13 +229,13 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     return (await store.get<number>('as:ownerchat', now())) ?? config.trustedIds[0] ?? null;
   }
 
-  interface Incoming { target: Target; text: string; firstName?: string; whoHtml: string; canAutoSend: boolean; ownerChatId: number }
+  interface Incoming { target: Target; text: string; firstName?: string; whoHtml: string; canAutoSend: boolean; ownerChatId: number; context?: Turn[] }
 
   async function assist(m: Incoming) {
     if (!assistant) return;
     const ck = keyOf(m.target);
     const mode = await assistant.getMode();
-    const res = await assistant.onClientMessage(ck, m.text, m.firstName);
+    const res = await assistant.onClientMessage(ck, m.text, m.firstName, m.context);
     log('Помощник', { channel: m.target.kind, mode, result: res.kind, why: res.kind === 'skip' ? res.why : undefined });
     if (res.kind === 'skip') return;
 
@@ -301,9 +301,17 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       if (await store.get(`ig:mid:${m.mid}`, now())) continue; // Meta может прислать одно событие дважды
       await store.set(`ig:mid:${m.mid}`, 1, now() + DAY_MS);
       if (owner === null) { log('Instagram: не знаю чат Алии для черновиков (подключите бота в Telegram Business)'); continue; }
+      // Переписка из Instagram, включая сообщения Алии до включения помощника, и имя клиента
+      let context: Turn[] | undefined;
+      try {
+        const h = await fetchHistory(ig, m.senderId, 12, deps.fetch);
+        if (h.length) context = h.map(t => ({ role: t.fromAliia ? 'aliia' as const : 'client' as const, text: t.text }));
+      } catch (err) { log('Instagram: не получил историю', (err as Error).message); }
+      const p = await fetchProfile(ig, m.senderId, deps.fetch).catch(() => ({} as { name?: string; username?: string }));
+      const who = p.username ? `@${esc(p.username)}${p.name ? ` (${esc(p.name)})` : ''}` : 'клиент';
       await assist({
-        target: { kind: 'ig', userId: m.senderId }, text: m.text,
-        whoHtml: 'клиент в Instagram (<a href="https://www.instagram.com/direct/inbox/">директ</a>)', canAutoSend: true, ownerChatId: owner,
+        target: { kind: 'ig', userId: m.senderId }, text: m.text, firstName: p.name?.split(' ')[0], context,
+        whoHtml: `${who} в Instagram (<a href="https://www.instagram.com/direct/inbox/">директ</a>)`, canAutoSend: true, ownerChatId: owner,
       });
     }
   }

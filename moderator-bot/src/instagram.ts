@@ -85,6 +85,35 @@ export async function sendText(cfg: InstagramConfig, recipientId: string, text: 
   return data.message_id;
 }
 
+export interface IgTurn { fromAliia: boolean; text: string; time: string }
+
+/**
+ * Последние сообщения переписки с клиентом (старые первыми), включая сообщения самой Алии,
+ * чтобы помощник видел контекст, даже если разговор начался до его включения.
+ */
+export async function fetchHistory(cfg: InstagramConfig, userId: string, limit = 12, f: Fetch = fetch): Promise<IgTurn[]> {
+  const url = `${cfg.apiBase}/${cfg.accountId}/conversations?platform=instagram&user_id=${encodeURIComponent(userId)}`
+    + `&fields=${encodeURIComponent(`messages.limit(${limit}){message,from,created_time}`)}`;
+  const res = await f(url, { headers: { authorization: `Bearer ${cfg.token}` } });
+  const data = await res.json().catch(() => ({})) as {
+    data?: { messages?: { data?: { message?: string; from?: { id?: string }; created_time?: string }[] } }[];
+    error?: { message?: string };
+  };
+  if (!res.ok) throw new Error(`Instagram история: ${data.error?.message ?? res.status}`);
+  const msgs = data.data?.[0]?.messages?.data ?? [];
+  return msgs
+    .map(m => ({ fromAliia: m.from?.id === cfg.accountId, text: (m.message ?? '').trim(), time: m.created_time ?? '' }))
+    .filter(m => m.text)
+    .reverse();
+}
+
+/** Имя и @username клиента для карточки черновика */
+export async function fetchProfile(cfg: InstagramConfig, userId: string, f: Fetch = fetch): Promise<{ name?: string; username?: string }> {
+  const res = await f(`${cfg.apiBase}/${encodeURIComponent(userId)}?fields=name,username`, { headers: { authorization: `Bearer ${cfg.token}` } });
+  if (!res.ok) return {};
+  return await res.json().catch(() => ({})) as { name?: string; username?: string };
+}
+
 /** Подписать аккаунт на вебхуки сообщений (один раз после получения токена) */
 export async function subscribe(cfg: InstagramConfig, f: Fetch = fetch): Promise<string> {
   const res = await f(`${cfg.apiBase}/${cfg.accountId}/subscribed_apps?subscribed_fields=messages`, {
