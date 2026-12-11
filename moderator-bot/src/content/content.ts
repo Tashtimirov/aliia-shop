@@ -80,9 +80,10 @@ export function createContent(d: ContentDeps) {
    * Один проход синхронизации. Возвращает публикации, которые бот увидел впервые.
    * Вызывается из cron раз в минуту, но к Instagram ходит не чаще раза в час.
    */
-  async function sync(force = false): Promise<ContentItem[]> {
+  async function sync(force = false, withTasks = true): Promise<ContentItem[]> {
     const ig = d.ig;
     if (!ig) return [];
+    if (withTasks) await runTasks();
     const last = (await store.get<number>('ct:lastsync', now())) ?? 0;
     if (!force && now() - last < SYNC_EVERY) return [];
     await store.set('ct:lastsync', now(), now() + KEEP);
@@ -179,9 +180,8 @@ export function createContent(d: ContentDeps) {
   d.bot.chatType('private').command('plan', async ctx => {
     if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
     if (!d.plan) return ctx.reply('Контент-план не настроен: нужен секрет ANTHROPIC_API_KEY.');
-    await ctx.reply('Собираю план на неделю, это займёт минуту…');
-    try { if (!await sendPlan([ctx.chat.id])) await ctx.reply('Не получилось собрать план, попробуйте позже.'); }
-    catch (err) { await ctx.reply(`Не получилось: ${(err as Error).message}`); }
+    await queue({ action: 'plan', chatId: ctx.chat.id });
+    return ctx.reply('Собираю план на неделю, пришлю через 1–2 минуты.');
   });
 
   async function reviewDue() {
@@ -207,18 +207,21 @@ export function createContent(d: ContentDeps) {
     if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
     if (!d.ig) return ctx.reply('Instagram не подключён: нужны секреты INSTAGRAM_* в настройках воркера.');
     const arg = ctx.match ?? '';
-    if (/обнов|sync|refresh/i.test(arg)) await sync(true);
+    // Долгие действия (запросы к Instagram, Claude) Телеграм не ждёт дольше 10 с: ставим в очередь,
+    // их выполнит cron в течение минуты, а сейчас сразу отвечаем
     if (/разбор|review/i.test(arg)) {
-      // Разобрать последнюю публикацию прямо сейчас (для проверки), только тому, кто спросил
       if (!d.review) return ctx.reply('Разборы не настроены: нужен секрет ANTHROPIC_API_KEY.');
-      const all = await items(60);
-      const last = all.find(it => it.kind !== 'story') ?? all[0];
-      if (!last) return ctx.reply('Пока нечего разбирать: публикации ещё не собраны. Попробуйте «/content обновить».');
-      await ctx.reply('Смотрю публикацию, это займёт полминуты…');
-      try { await sendReview([last], all, [ctx.chat.id]); }
-      catch (err) { return ctx.reply(`Не получилось: ${(err as Error).message}`); }
-      return;
+      await queue({ action: 'review', chatId: ctx.chat.id });
+      return ctx.reply('Разберу последнюю публикацию и пришлю через 1–2 минуты.');
     }
+    if (/обнов|sync|refresh/i.test(arg)) {
+      await queue({ action: 'refresh', chatId: ctx.chat.id });
+      return ctx.reply('Обновляю цифры из Instagram, пришлю сводку через 1–2 минуты.');
+    }
+    return ctx.reply(await summary(), { link_preview_options: { is_disabled: true } });
+  });
+
+  async function summary(): Promise<string> {
     const list = await items(10);
     const err = await store.get<string>('ct:error', now());
     const text = list.length
@@ -229,8 +232,40 @@ export function createContent(d: ContentDeps) {
       const to = await recipients();
       text.push('', to.length ? `Разборы публикаций приходят: ${d.reviewTo === 'trusted' ? 'доверенным (TRUSTED_IDS)' : d.reviewTo === 'owner' ? 'Алие' : 'Алие и доверенным'}. «/content разбор» — разобрать последнюю сейчас.` : 'Разборы некому отправлять: впишите свой id (/id) в TRUSTED_IDS.');
     }
-    return ctx.reply(text.join('\n'), { link_preview_options: { is_disabled: true } });
-  });
+    return text.join('\n');
+  }
+
+  interface Task { action: 'refresh' | 'review' | 'plan'; chatId: number }
+
+  async function queue(t: Task) {
+    const list = (await store.get<Task[]>('ct:tasks', now())) ?? [];
+    // Повтор той же команды (или повторная доставка от Телеграма) не ставит задачу дважды
+    if (!list.some(x => x.action === t.action && x.chatId === t.chatId)) list.push(t);
+    await store.set('ct:tasks', list.slice(-20), now() + DAY);
+  }
+
+  /** Выполнить задачи из команд. Вызывается из cron (там нет 10-секундного лимита Телеграма) */
+  async function runTasks() {
+    const list = (await store.get<Task[]>('ct:tasks', now())) ?? [];
+    if (!list.length) return;
+    await store.del('ct:tasks');
+    const say = (chat: number, text: string) => d.bot.api.sendMessage(chat, text, { link_preview_options: { is_disabled: true } }).catch(err => log('Контент: не отправил', (err as Error).message));
+    for (const t of list) {
+      try {
+        if (t.action === 'refresh') { await sync(true, false); await say(t.chatId, await summary()); }
+        if (t.action === 'plan' && !await sendPlan([t.chatId])) await say(t.chatId, 'Не получилось собрать план, попробуйте позже.');
+        if (t.action === 'review') {
+          const all = await items(60);
+          const last = all.find(it => it.kind !== 'story') ?? all[0];
+          if (!last) await say(t.chatId, 'Пока нечего разбирать: публикации ещё не собраны. Попробуйте «/content обновить».');
+          else if (!await sendReview([last], all, [t.chatId])) await say(t.chatId, 'Не получилось сделать разбор, попробуйте позже.');
+        }
+      } catch (err) {
+        log('Контент: ошибка задачи', t.action, (err as Error).message);
+        await say(t.chatId, `Не получилось: ${(err as Error).message}`);
+      }
+    }
+  }
 
   return { sync, items };
 }

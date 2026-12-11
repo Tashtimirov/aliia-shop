@@ -126,8 +126,14 @@ test('«/content разбор» разбирает последнюю публи
   const t = setup({ fetch: g.f, review, config: { trustedIds: [ALIIA], instagram: IG, contentReviewTo: 'off' } });
   await t.tick(1000);
   await t.pm(ALIIA, '/content разбор', CMD);
+  assert.equal(seen.length, 0, 'сразу не думает: Телеграм ждёт ответа не дольше 10 с');
+  assert.match(t.lastText(), /пришлю через 1–2 минуты/);
+  await t.pm(ALIIA, '/content разбор', CMD); // повтор не ставит вторую задачу
+  await t.tick(60_000);
   assert.equal(seen.length, 1);
   assert.match(t.lastText(), /Совет/);
+  await t.tick(60_000);
+  assert.equal(seen.length, 1);
 });
 
 test('контент-план: в воскресенье в 18:00 по Бангкоку раз в неделю, /plan — по запросу', async () => {
@@ -143,5 +149,18 @@ test('контент-план: в воскресенье в 18:00 по Банг�
   assert.ok(t.did('sendMessage', p => p.chat_id === ILDAR && /Контент-план на неделю/.test(p.text) && /примерка флиса/.test(p.text)));
 
   await t.pm(ILDAR, '/plan', { entities: [{ type: 'bot_command', offset: 0, length: 5 }] });
+  assert.equal(calls.length, 1);
+  await t.tick(60_000);
   assert.equal(calls.length, 2);
+});
+
+test('«/content обновить»: сразу ответ, через минуту свежая сводка', async () => {
+  const g = graph();
+  const t = setup({ fetch: g.f, config: { trustedIds: [ALIIA], instagram: IG } });
+  await t.pm(ALIIA, '/content обновить', CMD);
+  assert.equal(g.urls.length, 0, 'в Instagram из обработчика команды не ходит');
+  assert.match(t.lastText(), /Обновляю/);
+  await t.tick(60_000);
+  assert.match(t.lastText(), /Последние публикации/);
+  assert.match(t.lastText(), /👁 5200/);
 });
