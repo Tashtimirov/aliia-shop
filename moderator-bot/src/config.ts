@@ -1,5 +1,6 @@
 import type { InstagramConfig } from './instagram.ts';
 import { DEFAULT_PRICING, type Pricing } from './orders/pricing.ts';
+import { DEFAULT_THRESHOLDS, type Thresholds } from './castings/castings.ts';
 
 export interface Config {
   token: string;
@@ -33,6 +34,8 @@ export interface Config {
   /** CRM: реальный курс обмена ₽ за бат (для оценки дохода) и цель дохода в месяц, бат */
   realRate?: number;
   goalThb?: number;
+  /** Съёмки: минимум «на руки» за съёмку, бат (Бангкок, Паттайя, рядом с Паттайей) */
+  castingThresholds?: Thresholds;
 }
 
 export const DEFAULT_ALLOWED_LINKS = [
@@ -82,5 +85,10 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     contentReviewTo: (['trusted', 'owner', 'both', 'off'] as const).find(m => m === env.CONTENT_REVIEW_TO?.trim()) ?? 'trusted',
     realRate: Number(env.CRM_REAL_RATE) > 0 ? Number(env.CRM_REAL_RATE) : 2.7,
     goalThb: int(env.CRM_GOAL_THB, 200_000),
+    castingThresholds: {
+      bangkok: int(env.CASTING_MIN_BANGKOK, DEFAULT_THRESHOLDS.bangkok),
+      pattaya: int(env.CASTING_MIN_PATTAYA, DEFAULT_THRESHOLDS.pattaya),
+      nearby: int(env.CASTING_MIN_NEARBY, DEFAULT_THRESHOLDS.nearby),
+    },
   };
 }
