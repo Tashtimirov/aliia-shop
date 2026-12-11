@@ -173,3 +173,27 @@ test('доход Алии с заказа', async () => {
   assert.equal(Math.round(income(o, {})), Math.round(5820 / 2.7 - 1490)); // ≈ 666 бат
   assert.equal(Math.round(income({ rub: 3900 } as any, {})), Math.round(3900 / 2.7 - 1000));
 });
+
+test('иконка приложения: аватарка Instagram, иначе сумка', async () => {
+  const { handleCrm } = await import('../src/orders/crm.ts');
+  const { MemoryStore } = await import('../src/store.ts');
+  const store = new MemoryStore();
+  const jpg = new Uint8Array(500).fill(7);
+  let apiCalls = 0, ok = true;
+  const deps = {
+    store, now: () => 1_000_000, botToken: 'x',
+    avatarUrl: async () => { apiCalls++; return ok ? 'https://cdn.example/a.jpg' : undefined; },
+    fetch: (async () => new Response(jpg, { headers: { 'content-type': 'image/jpeg' } })) as typeof fetch,
+  };
+  const icon = (p: string, d: import('../src/orders/crm.ts').CrmDeps = deps) => handleCrm(new Request('https://w.dev' + p), new URL('https://w.dev' + p), d);
+  const r = (await icon('/crm/icon-180.png'))!;
+  assert.equal(r.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(new Uint8Array(await r.arrayBuffer()), jpg);
+  await icon('/crm/icon-512.png');
+  assert.equal(apiCalls, 1); // картинка сохранена, Instagram второй раз не спрашиваем
+  ok = false;
+  const noAv = { ...deps, store: new MemoryStore() };
+  assert.equal((await icon('/crm/icon-192.png', noAv))!.headers.get('content-type'), 'image/png');
+  const { avatarUrl, ...plain } = deps;
+  assert.equal((await icon('/crm/icon-192.png', { ...plain, store: new MemoryStore() }))!.headers.get('content-type'), 'image/png');
+});

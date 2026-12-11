@@ -5,7 +5,7 @@ import { createBot } from './bot.ts';
 import { ALLOWED_UPDATES, COMMANDS } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { D1Store, type D1Database } from './d1Store.ts';
-import { parseWebhook, subscribe, verifyChallenge, verifySignature } from './instagram.ts';
+import { fetchOwnAvatar, parseWebhook, subscribe, verifyChallenge, verifySignature } from './instagram.ts';
 import { PRIVACY_HTML } from './privacy.ts';
 import { handleCrm } from './orders/crm.ts';
 
@@ -57,6 +57,7 @@ export default {
     const crm = await handleCrm(req, url, {
       store: g.store, now: Date.now, botToken: g.token, actions: g.orders,
       pricing: g.config.orderPricing, realRate: g.config.realRate, goalThb: g.config.goalThb,
+      avatarUrl: g.config.instagram ? () => fetchOwnAvatar(g.config.instagram!) : undefined,
     });
     if (crm) return crm;
     if (url.pathname === '/ig') {
