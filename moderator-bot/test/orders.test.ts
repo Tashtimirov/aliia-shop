@@ -110,39 +110,66 @@ test('без корзины обычный текст не превращает�
   assert.ok(!t.did('sendMessage', p => p.chat_id === CLIENT && /Ваш заказ/.test(p.text ?? '')));
 });
 
-test('CRM: вход по ссылке из бота, список заказов, клиенты, заметка', async () => {
+test('CRM-приложение: установка, вход по коду и по ссылке, главная, заказы, действия, клиенты', async () => {
   const { handleCrm } = await import('../src/orders/crm.ts');
   const t = shop();
   await t.connect({ can_reply: true });
   await t.pm(CLIENT, 'https://www.zara.com/th/en/coat.html S, 1490 бат');
   await t.cb(CLIENT, 'ord:submit');
-  await t.cb(t.OWNER, 'ord:price:1');
-  await t.pm(t.OWNER, '1490');
 
-  const now = () => 1_700_000_000_000;
-  const crm = (path: string, init: RequestInit = {}) => handleCrm(new Request('https://w.dev' + path, init), new URL('https://w.dev' + path), { store: t.store, now, botToken: 'x' });
+  const crm = (path: string, init: RequestInit = {}) => handleCrm(new Request('https://w.dev' + path, init), new URL('https://w.dev' + path),
+    { store: t.store, now: () => 1_700_000_000_000, botToken: 'x', actions: t.orders });
+  const post = (path: string, body: string, headers: Record<string, string> = {}) => crm(path, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers }, body });
 
-  // Без входа CRM закрыта, клиент не может получить ссылку
-  assert.equal((await crm('/crm'))!.status, 401);
-  await t.store.set('crm:origin', 'https://w.dev', now() + 1e9);
+  // Файлы приложения открыты, данные закрыты
+  assert.match(await (await crm('/crm/manifest.webmanifest'))!.text(), /"display":"standalone"/);
+  assert.equal((await crm('/crm/icon-192.png'))!.headers.get('content-type'), 'image/png');
+  assert.match(await (await crm('/crm/orders'))!.text(), /Прислать код в Telegram/);
+
+  // Вход по коду: бот присылает код Алие
+  assert.match(await (await post('/crm/code', ''))!.text(), /Код из 6 цифр/);
+  const code = t.lastTo(t.OWNER_CHAT).text.match(/(\d{6})/)![1];
+  assert.equal((await post('/crm/login', 'code=000000'))!.status, 401);
+  const login = await post('/crm/login', `code=${code}`);
+  assert.equal(login!.status, 303);
+  const headers = { cookie: `crm=${login!.headers.get('set-cookie')!.match(/crm=(\w+)/)![1]}` };
+  assert.equal((await post('/crm/login', `code=${code}`))!.status, 401, 'код одноразовый');
+
+  // Вход по ссылке из бота; клиенту ссылку не дают
+  await t.store.set('crm:origin', 'https://w.dev', 2e12);
   await t.pm(CLIENT, '/crm', { entities: [{ type: 'bot_command', offset: 0, length: 4 }] });
   assert.ok(!t.did('sendMessage', p => p.chat_id === CLIENT && /crm\/login/.test(p.text)));
-
   await t.pm(t.OWNER, '/crm', { entities: [{ type: 'bot_command', offset: 0, length: 4 }] });
   const link = t.lastTo(t.OWNER).text.match(/https:\/\/w\.dev(\/crm\/login\?t=\w+)/)![1];
-  const login = await crm(link);
-  assert.equal(login!.status, 303);
-  const sid = login!.headers.get('set-cookie')!.match(/crm=(\w+)/)![1];
-  assert.equal((await crm(link))!.status, 403, 'ссылка одноразовая');
+  assert.equal((await crm(link))!.status, 303);
+  assert.equal((await crm(link))!.status, 401, 'ссылка одноразовая');
 
-  const headers = { cookie: `crm=${sid}` };
-  const list = await (await crm('/crm', { headers }))!.text();
-  assert.match(list, /№1[\s\S]*U777[\s\S]*zara\.com[\s\S]*5\s820 ₽[\s\S]*сумма отправлена/);
-  assert.match(await (await crm('/crm?status=all&q=нет-такого', { headers }))!.text(), /Заказов нет/);
+  assert.match(await (await crm('/crm', { headers }))!.text(), /Сделать сейчас[\s\S]*<b>1<\/b><span>указать сумму/);
 
-  const saved = await crm('/crm/o/1', { method: 'POST', headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' }, body: 'note=VIP+клиент' });
-  assert.equal(saved!.status, 303);
-  assert.match(await (await crm('/crm/o/1', { headers }))!.text(), /VIP клиент/);
-  assert.match(await (await crm('/crm/clients', { headers }))!.text(), /Клиенты · 1[\s\S]*U777[\s\S]*5\s820 ₽/);
+  // Действия из приложения: клиент получает те же сообщения, что и от кнопок в Telegram
+  await post('/crm/o/1', 'action=price&value=1490', headers);
+  assert.match(t.lastTo(CLIENT).text, /5\s820 ₽/);
+  const bad = await post('/crm/o/1', 'action=bought', headers);
+  assert.match(bad!.headers.get('location')!, /err=/);
+  await post('/crm/o/1', 'action=paid', headers);
+  await post('/crm/o/1', 'action=bought', headers);
+  await post('/crm/o/1', 'action=ship&value=1234567890', headers);
+  assert.match(t.lastTo(CLIENT).text, /1234567890/);
+  await post('/crm/o/1', 'action=note&value=VIP+клиент', headers);
+  const detail = await (await crm('/crm/o/1', { headers }))!.text();
+  assert.match(detail, /VIP клиент[\s\S]*История[\s\S]*ждёт проверки[\s\S]*оплачен[\s\S]*отправлен/);
+
+  const home = await (await crm('/crm', { headers }))!.text();
+  assert.match(home, /Доход ≈ <b[^>]*>[\d\s ]+฿/);
+  assert.match(home, /1<\/b><span>оплаченный заказ/);
+  assert.match(await (await crm('/crm/orders?status=all', { headers }))!.text(), /№1 · U777[\s\S]*отправлен/);
+  assert.match(await (await crm('/crm/clients', { headers }))!.text(), /1<\/b><span>клиент[\s\S]*U777/);
   assert.equal(await crm('/other', { headers }), null);
+});
+
+test('доход Алии с заказа', async () => {
+  const { income } = await import('../src/orders/crm.ts');
+  const o = { rub: 5820, thb: 1490 } as any;
+  assert.equal(Math.round(income(o, {})), Math.round(5820 / 2.7 - 1490)); // ≈ 666 бат
+  assert.equal(Math.round(income({ rub: 3900 } as any, {})), Math.round(3900 / 2.7 - 1000));
 });

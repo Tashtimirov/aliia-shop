@@ -524,7 +524,10 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     review, reviewTo: config.contentReviewTo, trustedIds: config.trustedIds });
 
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
-  registerOrders({ bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails });
+  const orders = registerOrders({
+    bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails,
+    adminChats: async () => [...new Set([await ownerChat(), ...config.trustedIds].filter((x): x is number => !!x))],
+  });
 
 
   // ---------- Команды админов в группе ----------
@@ -664,5 +667,5 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   }
 
-  return { bot, runJobs, handleInstagram, content };
+  return { bot, runJobs, handleInstagram, orders: orders.actions, content };
 }
