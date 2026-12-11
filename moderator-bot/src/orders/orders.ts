@@ -3,6 +3,7 @@
 // заказ: сумма → оплата → выкуплено → отправлено с треком, а клиент получает сообщение на каждом шаге.
 import { type Bot, type Context, InlineKeyboard } from 'grammy';
 import type { GuardStore } from '../store.ts';
+import { LOGIN_TTL, randomId } from './crm.ts';
 import { DEFAULT_PRICING, findThb, fmtRub, fmtThb, parseAmount, priceRub, type Pricing } from './pricing.ts';
 
 export interface Item { url?: string; photo?: string; note?: string; thb?: number }
@@ -11,6 +12,8 @@ export type Status = 'new' | 'priced' | 'paid_claimed' | 'paid' | 'bought' | 'sh
 export interface Order {
   id: number; userId: number; name: string; username?: string; items: Item[]; status: Status;
   thb?: number; rub?: number; track?: string; createdAt: number; cardId?: number; cardChat?: number;
+  /** Заметка Алии из CRM, клиент её не видит */
+  note?: string;
 }
 interface Awaiting { kind: 'price' | 'track'; id: number }
 
@@ -304,6 +307,17 @@ export function registerOrders(d: OrdersDeps) {
     for (const id of await openIds()) { const o = await getOrder(id); if (o) list.push(o); }
     if (!list.length) return ctx.reply('Открытых заказов нет.');
     return ctx.reply(list.map(o => `№${o.id} · ${STATUS_TITLES[o.status]} · ${esc(o.name)}${o.rub ? ` · ${fmtRub(o.rub)}` : ''}`).join('\n'), { parse_mode: 'HTML' });
+  });
+
+  // Вход в CRM: одноразовая ссылка на 15 минут, открывает CRM на 30 дней
+  priv.command('crm', async ctx => {
+    if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
+    const origin = await store.get<string>('crm:origin', now());
+    if (!origin) return ctx.reply('Не знаю адрес воркера. Откройте один раз https://<ваш воркер>.workers.dev/setup и повторите /crm.');
+    const t = randomId();
+    await store.set(`crm:t:${t}`, { userId: ctx.from.id }, now() + LOGIN_TTL);
+    return ctx.reply(`CRM: все заказы и клиенты 👇\n${origin}/crm/login?t=${t}\n\nСсылка одноразовая и действует 15 минут, никому её не пересылайте. После входа CRM открывается без ссылки 30 дней.`,
+      { link_preview_options: { is_disabled: true } });
   });
 
   return { getOrder, sendCard };

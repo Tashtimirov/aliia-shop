@@ -6,6 +6,7 @@ export const COMMANDS: { scope: BotCommandScope; commands: BotCommand[] }[] = [
   { scope: { type: 'all_private_chats' }, commands: [
     { command: 'order', description: 'Оформить заказ' },
     { command: 'orders', description: 'Открытые заказы (для Алии)' },
+    { command: 'crm', description: 'Ссылка на CRM: все заказы и клиенты (для Алии)' },
     { command: 'assistant', description: 'ИИ-помощник в личке: включить или выключить' },
     { command: 'id', description: 'Узнать свой Telegram id' },
   ] },

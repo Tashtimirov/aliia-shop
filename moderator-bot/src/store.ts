@@ -10,6 +10,8 @@ export interface GuardStore {
   get<T>(key: string, now: number): Promise<T | null>;
   set(key: string, value: unknown, expiresAt: number): Promise<void>;
   del(key: string): Promise<void>;
+  /** Несколько значений разом (для CRM): отсутствующие и просроченные ключи пропускаются */
+  getMany<T>(keys: string[], now: number): Promise<Map<string, T>>;
   /** Отложенная задача: удалить уведомление, выгнать не прошедшего капчу */
   addJob(runAt: number, kind: string, data: Record<string, unknown>): Promise<void>;
   /** Забирает (и удаляет) задачи, время которых наступило */
@@ -38,6 +40,11 @@ export class MemoryStore implements GuardStore {
   }
   async set(key: string, value: unknown, expiresAt: number) { this.kv.set(key, { v: value, exp: expiresAt }); }
   async del(key: string) { this.kv.delete(key); }
+  async getMany<T>(keys: string[], now: number) {
+    const out = new Map<string, T>();
+    for (const k of keys) { const v = await this.get<T>(k, now); if (v !== null) out.set(k, v); }
+    return out;
+  }
   async addJob(runAt: number, kind: string, data: Record<string, unknown>) {
     this.jobs.push({ id: ++this.seq, runAt, kind, data });
   }

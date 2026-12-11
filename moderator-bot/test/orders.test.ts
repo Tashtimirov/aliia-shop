@@ -109,3 +109,40 @@ test('без корзины обычный текст не превращает�
   await t.pm(CLIENT, 'Здравствуйте, а когда будет распродажа?');
   assert.ok(!t.did('sendMessage', p => p.chat_id === CLIENT && /Ваш заказ/.test(p.text ?? '')));
 });
+
+test('CRM: вход по ссылке из бота, список заказов, клиенты, заметка', async () => {
+  const { handleCrm } = await import('../src/orders/crm.ts');
+  const t = shop();
+  await t.connect({ can_reply: true });
+  await t.pm(CLIENT, 'https://www.zara.com/th/en/coat.html S, 1490 бат');
+  await t.cb(CLIENT, 'ord:submit');
+  await t.cb(t.OWNER, 'ord:price:1');
+  await t.pm(t.OWNER, '1490');
+
+  const now = () => 1_700_000_000_000;
+  const crm = (path: string, init: RequestInit = {}) => handleCrm(new Request('https://w.dev' + path, init), new URL('https://w.dev' + path), { store: t.store, now, botToken: 'x' });
+
+  // Без входа CRM закрыта, клиент не может получить ссылку
+  assert.equal((await crm('/crm'))!.status, 401);
+  await t.store.set('crm:origin', 'https://w.dev', now() + 1e9);
+  await t.pm(CLIENT, '/crm', { entities: [{ type: 'bot_command', offset: 0, length: 4 }] });
+  assert.ok(!t.did('sendMessage', p => p.chat_id === CLIENT && /crm\/login/.test(p.text)));
+
+  await t.pm(t.OWNER, '/crm', { entities: [{ type: 'bot_command', offset: 0, length: 4 }] });
+  const link = t.lastTo(t.OWNER).text.match(/https:\/\/w\.dev(\/crm\/login\?t=\w+)/)![1];
+  const login = await crm(link);
+  assert.equal(login!.status, 303);
+  const sid = login!.headers.get('set-cookie')!.match(/crm=(\w+)/)![1];
+  assert.equal((await crm(link))!.status, 403, 'ссылка одноразовая');
+
+  const headers = { cookie: `crm=${sid}` };
+  const list = await (await crm('/crm', { headers }))!.text();
+  assert.match(list, /№1[\s\S]*U777[\s\S]*zara\.com[\s\S]*5\s820 ₽[\s\S]*сумма отправлена/);
+  assert.match(await (await crm('/crm?status=all&q=нет-такого', { headers }))!.text(), /Заказов нет/);
+
+  const saved = await crm('/crm/o/1', { method: 'POST', headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' }, body: 'note=VIP+клиент' });
+  assert.equal(saved!.status, 303);
+  assert.match(await (await crm('/crm/o/1', { headers }))!.text(), /VIP клиент/);
+  assert.match(await (await crm('/crm/clients', { headers }))!.text(), /Клиенты · 1[\s\S]*U777[\s\S]*5\s820 ₽/);
+  assert.equal(await crm('/other', { headers }), null);
+});
