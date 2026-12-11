@@ -5,6 +5,7 @@ import { dmSpamReason, extractMentions, extractUrls, findPhone, fingerprint, isA
 import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
+import { claudeLessons, createLearning, type Suggest } from './assistant/learning.ts';
 import { registerOrders } from './orders/orders.ts';
 import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
@@ -15,6 +16,8 @@ export interface Deps {
   log?: (...args: unknown[]) => void;
   /** ИИ-помощник (в тестах подменяется). По умолчанию Claude, если задан ANTHROPIC_API_KEY */
   think?: Think;
+  /** Предложения дополнений к базе по правкам Алии (в тестах подменяется) */
+  suggest?: Suggest;
   /** fetch для запросов к Instagram (в тестах подменяется) */
   fetch?: typeof fetch;
 }
@@ -156,7 +159,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (!biz?.enabled) return;
     if (msg.from.id === biz.ownerId) { // свои сообщения Алии не проверяем, но помощник должен знать, что она отвечает сама
       if (assistant && !msg.sender_business_bot && !ctx.editedBusinessMessage) {
-        await assistant.onOwnerMessage(chatKey(connId, msg.chat.id), msg.text ?? msg.caption ?? '');
+        await ownReply(chatKey(connId, msg.chat.id), msg.text ?? msg.caption ?? '');
       }
       return;
     }
@@ -205,13 +208,15 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   const think = deps.think ?? (config.anthropicApiKey ? claudeBrain({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const assistant = think ? createAssistant({ store, think, now, log, defaultMode: config.assistantMode, pauseHours: config.assistantPauseHours }) : null;
+  const learning = createLearning(store, now);
+  const suggest = deps.suggest ?? (config.anthropicApiKey ? claudeLessons({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const chatKey = (connId: string, chatId: number) => `tg:${connId}:${chatId}`;
   const igKey = (userId: string) => `ig:${userId}`;
   const ig = config.instagram;
 
   /** Куда отправлять ответ: личка Telegram через Business или директ Instagram */
   type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string };
-  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number }
+  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string }
   const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : igKey(t.userId));
 
   async function sendTo(t: Target, text: string) {
@@ -223,6 +228,16 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       await sendInstagram(ig, t.userId, text, deps.fetch);
     }
     await assistant!.onSent(keyOf(t), text);
+  }
+
+  /** Алия сама написала клиенту. Если перед этим она нажала «Отвечу сама», её ответ — правка черновика */
+  async function ownReply(ck: string, text: string) {
+    await assistant!.onOwnerMessage(ck, text);
+    const sk = await store.get<{ q: string; draft: string }>(`as:skipped:${ck}`, now());
+    if (sk && /[\p{L}\p{N}]/u.test(text)) {
+      await store.del(`as:skipped:${ck}`);
+      await learning.logEdit({ q: sk.q, draft: sk.draft, final: text.trim() });
+    }
   }
 
   /** Чат с ботом, куда приходят черновики: личка Алии с ботом (узнаём из Telegram Business) */
@@ -259,7 +274,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (res.kind === 'handoff') return; // в режиме черновиков Алия и так видит сообщение у себя
 
     const id = Math.random().toString(36).slice(2, 10);
-    const draft: Draft = { target: m.target, text: res.text, ownerChatId: m.ownerChatId };
+    const draft: Draft = { target: m.target, text: res.text, ownerChatId: m.ownerChatId, q: m.text };
     try {
       const card = await bot.api.sendMessage(m.ownerChatId,
         `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`,
@@ -297,7 +312,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
         // Сообщение со стороны Алии: её собственное (помощник замолкает) или эхо ответа помощника
         const ours = await store.get<string>(`ig:out:${m.recipientId}`, now());
         if (ours !== null && ours.trim() === m.text.trim()) { await store.del(`ig:out:${m.recipientId}`); continue; }
-        await assistant.onOwnerMessage(igKey(m.recipientId), m.text);
+        await ownReply(igKey(m.recipientId), m.text);
         continue;
       }
       if (m.senderId === ig.accountId || !m.text.trim()) continue; // вложения и истории без текста оставляем Алие
@@ -330,6 +345,8 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await store.del(`as:last:${keyOf(d.target)}`);
     if (await store.get<string>(`as:editing:${d.ownerChatId}`, now()) === id) await store.del(`as:editing:${d.ownerChatId}`);
     if (ctx.match[1] === 'skip') {
+      // Её собственный ответ в этом чате тоже научит помощника (см. ownReply)
+      await store.set(`as:skipped:${keyOf(d.target)}`, { q: d.q ?? '', draft: d.text }, now() + 3 * 3600_000);
       await ctx.answerCallbackQuery({ text: 'Хорошо, отвечаете сами' });
       return ctx.deleteMessage().catch(() => {});
     }
@@ -379,6 +396,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       const hint = d.target.kind === 'tg' ? 'Разрешите боту «Отвечать на сообщения» в Telegram Business.' : 'Instagram не принял ответ (прошло больше 24 ч или токен устарел).';
       return ctx.reply(`Не получилось отправить. ${hint}`);
     }
+    await learning.logEdit({ q: d.q ?? '', draft: d.text, final: text });
     await store.del(`as:d:${id}`);
     await store.del(`as:last:${keyOf(d.target)}`);
     if (d.cardId) await bot.api.editMessageReplyMarkup(chatId, d.cardId, { reply_markup: new InlineKeyboard().text('✅ Отправлен ваш вариант', 'as:noop') }).catch(() => {});
@@ -407,6 +425,105 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const c = modeCard(mode);
     await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
     return ctx.answerCallbackQuery({ text: 'Готово' });
+  });
+
+  // ---------- Обучение на правках: раз в неделю предложения в базу ответов ----------
+
+  const WEEK_MS = 7 * DAY_MS;
+  interface Proposal { items: string[]; added: number[] }
+
+  function proposalKb(pid: string, p: Proposal) {
+    const kb = new InlineKeyboard();
+    const left = p.items.map((_, i) => i).filter(i => !p.added.includes(i));
+    left.forEach((i, n) => { kb.text(`➕ ${i + 1}`, `as:les:add:${pid}:${i}`); if (n % 5 === 4) kb.row(); });
+    if (left.length) kb.row().text('✅ Добавить все', `as:les:add:${pid}:all`).text('🙅 Не надо', `as:les:no:${pid}`);
+    else kb.text('✅ Добавлено в базу', 'as:noop');
+    return kb;
+  }
+
+  /**
+   * Собрать правки и предложить Алие дополнения к базе. Сам запускается раз в неделю днём по Бангкоку,
+   * force — по кнопке в /lessons. Возвращает, что получилось, для ответа на кнопку.
+   */
+  async function proposeLessons(force = false): Promise<string> {
+    if (!assistant || !suggest) return 'Помощник не настроен';
+    if (!force) {
+      const last = await store.get<number>('as:lessons:at', now());
+      if (last === null) { await store.set('as:lessons:at', now(), now() + 10 * 365 * DAY_MS); return 'начало недели'; }
+      const bkkHour = new Date(now() + 7 * 3600_000).getUTCHours();
+      if (now() - last < WEEK_MS || bkkHour < 11 || bkkHour >= 20) return 'ещё рано';
+    }
+    const owner = await ownerChat();
+    if (owner === null) return 'Не знаю ваш чат с ботом';
+    await store.set('as:lessons:at', now(), now() + 10 * 365 * DAY_MS); // до запроса к Claude, чтобы cron не повторил
+    const edits = await learning.edits();
+    if (!edits.length) return 'Правок пока нет';
+    let items: string[];
+    try {
+      items = await suggest(edits, await learning.lessons());
+    } catch (err) {
+      log('Обучение: ошибка Claude', (err as Error).message);
+      return 'Не получилось, попробуйте позже';
+    }
+    await learning.clearEdits();
+    if (!items.length) return 'Из правок нечего добавить в базу';
+    const pid = Math.random().toString(36).slice(2, 10);
+    const p: Proposal = { items, added: [] };
+    await store.set(`as:prop:${pid}`, p, now() + WEEK_MS);
+    await bot.api.sendMessage(owner,
+      `📚 Вы поправили помощника ${edits.length} раз(а). Вот что предлагаю запомнить в базе ответов:\n\n${items.map((t, i) => `${i + 1}. ${esc(t)}`).join('\n')}\n\nНажмите номер, чтобы добавить пункт, или «Добавить все». Без вашего «да» ничего не добавится.`,
+      { parse_mode: 'HTML', reply_markup: proposalKb(pid, p) }).catch(err => log('Обучение: не отправил', (err as Error).message));
+    return `Предложений: ${items.length}`;
+  }
+
+  bot.callbackQuery(/^as:les:add:(\w+):(\d+|all)$/, async ctx => {
+    const pid = ctx.match[1];
+    const p = await store.get<Proposal>(`as:prop:${pid}`, now());
+    if (!p) { await ctx.answerCallbackQuery({ text: 'Предложение устарело' }); return ctx.editMessageReplyMarkup().catch(() => {}); }
+    const pick = ctx.match[2] === 'all' ? p.items.map((_, i) => i).filter(i => !p.added.includes(i)) : [Number(ctx.match[2])].filter(i => i < p.items.length && !p.added.includes(i));
+    await learning.addLessons(pick.map(i => p.items[i]));
+    p.added.push(...pick);
+    await store.set(`as:prop:${pid}`, p, now() + WEEK_MS);
+    await ctx.answerCallbackQuery({ text: 'Добавлено в базу ✅' });
+    await ctx.editMessageReplyMarkup({ reply_markup: proposalKb(pid, p) }).catch(() => {});
+  });
+  bot.callbackQuery(/^as:les:no:(\w+)$/, async ctx => {
+    await store.del(`as:prop:${ctx.match[1]}`);
+    await ctx.answerCallbackQuery({ text: 'Хорошо, не добавляю' });
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text('🙅 Не добавлено', 'as:noop') }).catch(() => {});
+  });
+
+  async function lessonsCard() {
+    const list = await learning.lessons();
+    const edits = (await learning.edits()).length;
+    const kb = new InlineKeyboard();
+    list.forEach((_, i) => { kb.text(`🗑 ${i + 1}`, `as:les:del:${i}`); if (i % 5 === 4) kb.row(); });
+    if (edits) kb.row().text('📚 Предложить сейчас', 'as:les:now');
+    const text = (list.length
+      ? `📚 Что помощник выучил по вашим правкам:\n\n${list.map((t, i) => `${i + 1}. ${t}`).join('\n')}\n\n🗑 с номером убирает пункт.`
+      : '📚 Помощник пока ничего не выучил по вашим правкам.')
+      + `\n\nНовых правок: ${edits}. Раз в неделю я предлагаю, что из них запомнить.`;
+    return { text, kb };
+  }
+
+  bot.chatType('private').command('lessons', async ctx => {
+    if (!await canManage(ctx.from.id)) return;
+    if (!assistant) return ctx.reply('Помощник не настроен: нужен секрет ANTHROPIC_API_KEY в настройках воркера.');
+    const c = await lessonsCard();
+    return ctx.reply(c.text, { reply_markup: c.kb });
+  });
+  bot.callbackQuery(/^as:les:del:(\d+)$/, async ctx => {
+    if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    await learning.removeLesson(Number(ctx.match[1]));
+    const c = await lessonsCard();
+    await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
+    return ctx.answerCallbackQuery({ text: 'Убрано' });
+  });
+  bot.callbackQuery('as:les:now', async ctx => {
+    if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery({ text: 'Смотрю правки…' });
+    const res = await proposeLessons(true);
+    if (!res.startsWith('Предложений')) await ctx.reply(res);
   });
 
   // ---------- Новые участники: капча, чужие боты ----------
@@ -647,6 +764,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
         log('Ошибка задачи', job.kind, (err as Error).message);
       }
     }
+    await proposeLessons().catch(err => log('Обучение: ошибка', (err as Error).message));
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();
       await store.cleanup(now());

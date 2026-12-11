@@ -12,7 +12,8 @@ export interface Decision {
   /** Для Алии: о чём вопрос и почему передано ей */
   reason: string;
 }
-export type Think = (history: Turn[], clientName?: string) => Promise<Decision>;
+/** notes — дополнения к базе ответов, которые Алия одобрила по своим правкам */
+export type Think = (history: Turn[], clientName?: string, notes?: string[]) => Promise<Decision>;
 
 export const DEFAULT_MODEL = 'claude-opus-5-5';
 
@@ -65,7 +66,7 @@ export function toMessages(history: Turn[], clientName?: string): Anthropic.Beta
 export function claudeBrain(opts: { apiKey: string; model?: string; client?: Anthropic }): Think {
   const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey });
   const model = opts.model || DEFAULT_MODEL;
-  return async (history, clientName) => {
+  return async (history, clientName, notes) => {
     const messages = toMessages(history, clientName);
     if (!messages.length || messages[messages.length - 1].role !== 'user') {
       return { action: 'handoff', reply: '', reason: 'нет нового вопроса клиента' };
@@ -76,7 +77,11 @@ export function claudeBrain(opts: { apiKey: string; model?: string; client?: Ant
       // Если Claude откажется отвечать, запрос сам повторится на запасной модели
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }],
+      system: [
+        { type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } },
+        // Одобренные Алией дополнения: они новее базы и важнее её, если что-то расходится
+        ...(notes?.length ? [{ type: 'text' as const, text: `Дополнения к базе ответов (новее базы; если расходятся с ней, верны дополнения):\n${notes.map(n => '- ' + n).join('\n')}` }] : []),
+      ],
       output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
       messages,
     });

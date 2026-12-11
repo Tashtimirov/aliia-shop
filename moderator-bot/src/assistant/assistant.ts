@@ -89,7 +89,8 @@ export function createAssistant(deps: AssistantDeps) {
       if (isReaction(clean)) return { kind: 'skip', why: 'reaction' };
       let d: Decision;
       try {
-        d = await deps.think(turns, clientName);
+        const notes = (await store.get<string[]>('as:lessons', now())) ?? [];
+        d = await deps.think(turns, clientName, notes);
       } catch (err) {
         log('Помощник: ошибка Claude', (err as Error).message);
         return { kind: 'skip', why: 'error' };
