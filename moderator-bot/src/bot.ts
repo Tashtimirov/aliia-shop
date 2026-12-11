@@ -8,6 +8,7 @@ import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { registerOrders } from './orders/orders.ts';
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
+import { claudePlan, type Plan } from './content/plan.ts';
 import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
@@ -19,6 +20,8 @@ export interface Deps {
   think?: Think;
   /** Разбор публикаций Instagram (в тестах подменяется). По умолчанию Claude */
   review?: Review;
+  /** Контент-план на неделю (в тестах подменяется). По умолчанию Claude */
+  plan?: Plan;
   /** fetch для запросов к Instagram (в тестах подменяется) */
   fetch?: typeof fetch;
 }
@@ -521,7 +524,8 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   // Публикации Instagram со статистикой (src/content/): раз в час, только чтение через официальный API
   const review = deps.review ?? (config.anthropicApiKey ? claudeReview({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const content = createContent({ bot, store, now, log, ig: config.instagram, fetch: deps.fetch, canManage, ownerChat,
-    review, reviewTo: config.contentReviewTo, trustedIds: config.trustedIds });
+    review, reviewTo: config.contentReviewTo,
+    plan: deps.plan ?? (config.anthropicApiKey ? claudePlan({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined), trustedIds: config.trustedIds });
 
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
   const orders = registerOrders({

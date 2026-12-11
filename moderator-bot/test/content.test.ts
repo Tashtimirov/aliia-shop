@@ -129,3 +129,19 @@ test('«/content разбор» разбирает последнюю публи
   assert.equal(seen.length, 1);
   assert.match(t.lastText(), /Совет/);
 });
+
+test('контент-план: в воскресенье в 18:00 по Бангкоку раз в неделю, /plan — по запросу', async () => {
+  const g = graph();
+  const ILDAR = 777;
+  const calls: string[] = [];
+  const plan = async (items: { id: string }[], today: string) => { calls.push(`${today}:${items.length}`); return 'Пн — Рилс: примерка флиса Uniqlo'; };
+  const t = setup({ fetch: g.f, plan, config: { trustedIds: [ILDAR], instagram: IG } });
+  // Старт: вторник 14.11.2023 22:13 UTC. Ближайшее воскресенье 11:00 UTC — 19.11
+  for (let h = 0; h < 24 * 6; h++) await t.tick(3600_000);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /^2023-11-19:3$/);
+  assert.ok(t.did('sendMessage', p => p.chat_id === ILDAR && /Контент-план на неделю/.test(p.text) && /примерка флиса/.test(p.text)));
+
+  await t.pm(ILDAR, '/plan', { entities: [{ type: 'bot_command', offset: 0, length: 5 }] });
+  assert.equal(calls.length, 2);
+});
