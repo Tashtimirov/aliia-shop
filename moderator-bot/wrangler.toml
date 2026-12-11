@@ -30,6 +30,10 @@ CONTENT_REVIEW_TO = "trusted"
 # CRM: реальный курс обмена (для оценки дохода Алии) и цель дохода в месяц, бат
 CRM_REAL_RATE = "2.7"
 CRM_GOAL_THB = "200000"
+# Съёмки для Алии (/casting): минимум «на руки» за съёмку, бат. Пхукет и дальше — только с оплатой дороги и жилья.
+CASTING_MIN_BANGKOK = "5000"
+CASTING_MIN_PATTAYA = "3000"
+CASTING_MIN_NEARBY = "4000"
 
 # Журнал работы бота в панели Cloudflare (бесплатно в пределах лимита Workers Free)
 [observability]

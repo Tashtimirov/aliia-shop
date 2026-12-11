@@ -6,6 +6,9 @@ import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { registerOrders } from './orders/orders.ts';
+import { registerCastings, telegramImageLoader } from './castings/castings.ts';
+import { claudeAnalyze, type Analyze } from './castings/analyze.ts';
+import type { CastingInput } from './castings/analyze.ts';
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
 import { claudePlan, type Plan } from './content/plan.ts';
@@ -22,6 +25,10 @@ export interface Deps {
   review?: Review;
   /** Контент-план на неделю (в тестах подменяется). По умолчанию Claude */
   plan?: Plan;
+  /** Разбор кастингов (в тестах подменяется). По умолчанию Claude */
+  analyzeCasting?: Analyze;
+  /** Загрузка скриншота кастинга из Telegram (в тестах подменяется) */
+  loadImage?: (fileId: string) => Promise<CastingInput['image'] | undefined>;
   /** fetch для запросов к Instagram (в тестах подменяется) */
   fetch?: typeof fetch;
 }
@@ -526,6 +533,14 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   const content = createContent({ bot, store, now, log, ig: config.instagram, fetch: deps.fetch, canManage, ownerChat,
     review, reviewTo: config.contentReviewTo,
     plan: deps.plan ?? (config.anthropicApiKey ? claudePlan({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined), trustedIds: config.trustedIds });
+
+  // Съёмки: Алия или Ильдар пересылают кастинг, Ильдар получает карточку с разбором (src/castings/).
+  // Стоит перед заказами, чтобы скриншоты кастингов не попали в корзину.
+  registerCastings({
+    bot, store, now, log, canManage, ownerChat, reviewers: config.trustedIds, thresholds: config.castingThresholds,
+    analyze: deps.analyzeCasting ?? (config.anthropicApiKey ? claudeAnalyze({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined),
+    loadImage: deps.loadImage ?? telegramImageLoader(bot, config.token),
+  });
 
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
   const orders = registerOrders({
