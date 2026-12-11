@@ -44,6 +44,9 @@ export function setup(extra: { think?: Think; config?: Partial<Config>; fetch?: 
   const cb = (from: number, data: string) => bot.handleUpdate({ update_id: uid++,
     callback_query: { id: String(uid), from: user(from), chat_instance: 'c', data,
       message: { message_id: 1, date: 0, chat: { id: GROUP, type: 'supergroup', title: 'Алия' } } } } as any);
+  /** Сообщение в личку с ботом (например, Алия пишет свой вариант ответа) */
+  const pm = (from: number, text: string, extra: any = {}) => bot.handleUpdate({ update_id: uid++,
+    message: { message_id: uid, date: 0, chat: { id: from, type: 'private', first_name: 'x' }, from: user(from), text, ...extra } } as any);
   const tick = async (ms: number) => {
     clock += ms;
     await runJobs();
@@ -52,7 +55,7 @@ export function setup(extra: { think?: Think; config?: Partial<Config>; fetch?: 
   const lastText = () => calls.filter(c => c.method === 'sendMessage').at(-1)?.payload.text as string;
   const clear = () => { calls.length = 0; };
   const pending = (userId: number) => store.get(`pending:${GROUP}:${userId}`, clock);
-  return { bot, handleInstagram, store, pending, calls, msg, join, cb, tick, did, lastText, clear, logs };
+  return { bot, handleInstagram, store, pending, calls, msg, pm, join, cb, tick, did, lastText, clear, logs };
 }
 
 export function biz(extra: Parameters<typeof setup>[0] = {}) {

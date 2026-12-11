@@ -144,6 +144,32 @@ test('Instagram: помощник видит прошлые сообщения �
   assert.ok(t.gets.some(u => u.includes('/1784/conversations?platform=instagram&user_id=9001')));
 });
 
+test('Instagram: Алия правит черновик и отправляет свой вариант', async () => {
+  const t = igSetup('draft');
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.handleInstagram([t.dm('Сколько идёт доставка?', 'm1')]);
+  const card = t.calls.find(c => c.method === 'sendMessage' && /Предлагаю ответить/.test(c.payload.text))!;
+  const btn = (re: RegExp) => (card.payload.reply_markup.inline_keyboard.flat() as any[]).find(b => re.test(b.callback_data)).callback_data;
+
+  await t.cb(t.OWNER, btn(/^as:edit:/));
+  const prompt = t.calls.filter(c => c.method === 'sendMessage').at(-1)!.payload;
+  assert.match(prompt.text, /<code>Доставка 5–15 дней 🙌<\/code>/);
+  assert.equal(prompt.reply_markup.force_reply, true);
+  assert.equal(t.sent.length, 0);
+
+  await t.pm(t.OWNER_CHAT, 'Доставка около 2 недель до пункта СДЭК 🌷');
+  assert.equal(t.sent.length, 1);
+  assert.equal(t.sent[0].body.message.text, 'Доставка около 2 недель до пункта СДЭК 🌷');
+  assert.ok(t.did('sendMessage', p => p.text === 'Отправлено ✅'));
+
+  // Черновик использован: следующее сообщение Алии боту клиенту не уходит, повторная кнопка не срабатывает
+  await t.pm(t.OWNER_CHAT, 'просто заметка');
+  assert.equal(t.sent.length, 1);
+  await t.cb(t.OWNER, btn(/^as:send:/));
+  assert.equal(t.sent.length, 1);
+});
+
 test('Instagram: без настроек ничего не делает', async () => {
   const t = biz({ think: async () => ({ action: 'reply', reply: 'x', reason: '' }) });
   await t.connect({ can_reply: true });

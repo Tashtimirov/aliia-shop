@@ -263,7 +263,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       const card = await bot.api.sendMessage(m.ownerChatId,
         `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true },
-          reply_markup: new InlineKeyboard().text('✅ Отправить', `as:send:${id}`).text('✋ Отвечу сама', `as:skip:${id}`) });
+          reply_markup: new InlineKeyboard().text('✅ Отправить', `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row().text('✋ Отвечу сама', `as:skip:${id}`) });
       draft.cardId = card.message_id;
     } catch (err) {
       log('Помощник: не отправил черновик', (err as Error).message);
@@ -273,6 +273,8 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const ttl = m.target.kind === 'ig' ? 23 * 3600_000 : DAY_MS;
     await store.set(`as:d:${id}`, draft, now() + ttl);
     await store.set(`as:last:${ck}`, { ...draft, id }, now() + ttl);
+    // Ответ Алии на карточку (reply) тоже считается её вариантом ответа клиенту
+    if (draft.cardId) await store.set(`as:card:${m.ownerChatId}:${draft.cardId}`, id, now() + ttl);
   }
 
   async function assistTelegram(connId: string, biz: Biz, msg: Message) {
@@ -325,6 +327,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
     await store.del(`as:d:${id}`);
     await store.del(`as:last:${keyOf(d.target)}`);
+    if (await store.get<string>(`as:editing:${d.ownerChatId}`, now()) === id) await store.del(`as:editing:${d.ownerChatId}`);
     if (ctx.match[1] === 'skip') {
       await ctx.answerCallbackQuery({ text: 'Хорошо, отвечаете сами' });
       return ctx.deleteMessage().catch(() => {});
@@ -340,6 +343,46 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   });
   bot.callbackQuery('as:noop', ctx => ctx.answerCallbackQuery());
+
+  // «✏️ Править»: Алия пишет свой вариант следующим сообщением (или ответом на карточку), бот отправляет его клиенту
+  const EDIT_TTL = 2 * 3600_000;
+  bot.callbackQuery(/^as:edit:(\w+)$/, async ctx => {
+    const id = ctx.match[1];
+    const d = await store.get<Draft>(`as:d:${id}`, now());
+    if (!d) {
+      await ctx.answerCallbackQuery({ text: 'Черновик устарел' });
+      return ctx.editMessageReplyMarkup().catch(() => {});
+    }
+    await store.set(`as:editing:${d.ownerChatId}`, id, now() + EDIT_TTL);
+    await ctx.answerCallbackQuery({ text: 'Напишите свой вариант' });
+    const prompt = await bot.api.sendMessage(d.ownerChatId,
+      `✏️ Напишите свой вариант следующим сообщением, я отправлю его клиенту.\n\nЧерновик (нажмите на текст, чтобы скопировать и поправить):\n<code>${esc(d.text)}</code>`,
+      { parse_mode: 'HTML', reply_markup: { force_reply: true, input_field_placeholder: 'Ваш ответ клиенту' } }).catch(() => null);
+    if (prompt) await store.set(`as:card:${d.ownerChatId}:${prompt.message_id}`, id, now() + EDIT_TTL);
+  });
+
+  bot.chatType('private').on('message:text', async (ctx, next) => {
+    if (!assistant || ctx.msg.text.startsWith('/')) return next();
+    const chatId = ctx.chat.id;
+    const replyTo = ctx.msg.reply_to_message?.message_id;
+    const id = (replyTo && await store.get<string>(`as:card:${chatId}:${replyTo}`, now())) || await store.get<string>(`as:editing:${chatId}`, now());
+    if (!id) return next();
+    const d = await store.get<Draft>(`as:d:${id}`, now());
+    await store.del(`as:editing:${chatId}`);
+    if (!d || d.ownerChatId !== chatId) return ctx.reply('Этот черновик уже устарел или отправлен. Ответьте клиенту в самом мессенджере.');
+    const text = ctx.msg.text.trim();
+    try {
+      await sendTo(d.target, text);
+    } catch (err) {
+      log('Помощник: не отправил вариант Алии', (err as Error).message);
+      const hint = d.target.kind === 'tg' ? 'Разрешите боту «Отвечать на сообщения» в Telegram Business.' : 'Instagram не принял ответ (прошло больше 24 ч или токен устарел).';
+      return ctx.reply(`Не получилось отправить. ${hint}`);
+    }
+    await store.del(`as:d:${id}`);
+    await store.del(`as:last:${keyOf(d.target)}`);
+    if (d.cardId) await bot.api.editMessageReplyMarkup(chatId, d.cardId, { reply_markup: new InlineKeyboard().text('✅ Отправлен ваш вариант', 'as:noop') }).catch(() => {});
+    await ctx.reply('Отправлено ✅', { reply_parameters: { message_id: ctx.msg.message_id } });
+  });
 
   const canManage = async (userId: number) => config.trustedIds.includes(userId) || !!(await store.get(`owner:${userId}`, now()));
 
