@@ -293,3 +293,29 @@ test('перенос заказов файлом в боте: Алия прис�
   await send(3, 555);
   assert.ok(!t.calls.some(c => c.method === 'sendMessage' && /Перенесено/.test(c.payload.text)), 'чужому нельзя');
 });
+
+test('зашифрованный перенос: открытый ключ воркера, перенос один раз', async () => {
+  const { MemoryStore } = await import('../src/store.ts');
+  const { sealKey, runSealedImport } = await import('../src/orders/sealed.ts');
+  const store = new MemoryStore();
+  const pub = await sealKey(store as any, 1000);
+  assert.ok(pub.x && !('d' in pub), 'наружу только открытый ключ');
+  assert.deepEqual(await sealKey(store as any, 2000), pub, 'ключ не меняется');
+  // Шифруем так же, как scripts/seal.py
+  const ALG = { name: 'ECDH', namedCurve: 'P-256' };
+  const eph = await crypto.subtle.generateKey(ALG, true, ['deriveBits']) as CryptoKeyPair;
+  const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('jwk', pub, ALG, false, []) }, eph.privateKey, 256);
+  const hk = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new TextEncoder().encode('aliia-crm-seal') }, hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key,
+    new TextEncoder().encode(JSON.stringify({ orders: [{ userId: -1, igChat: 'c', name: 'Клиент', status: 'shipped', createdAt: 5, items: [] }] }))));
+  const b64 = (u: Uint8Array) => Buffer.from(u).toString('base64');
+  const { x, y, kty, crv } = await crypto.subtle.exportKey('jwk', eph.publicKey) as JsonWebKey;
+  const sealed = JSON.stringify({ epk: { x, y, kty, crv }, iv: b64(iv), ct: b64(ct) });
+  const msgs: string[] = [];
+  assert.deepEqual(await runSealedImport(store as any, 3000, async t => msgs.push(t), sealed), { added: 1, skipped: 0, check: 1 });
+  assert.equal(await runSealedImport(store as any, 4000, async t => msgs.push(t), sealed), null);
+  assert.equal(msgs.length, 1);
+  assert.equal(await runSealedImport(store as any, 4000, undefined, ''), null);
+});
