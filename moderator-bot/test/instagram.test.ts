@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
 import type { Think, Turn } from '../src/assistant/brain.ts';
-import { clip, parseWebhook, verifyChallenge, verifySignature, type InstagramConfig, type IgMessage } from '../src/instagram.ts';
+import { clip, parseComments, parseWebhook, verifyChallenge, verifySignature, type InstagramConfig, type IgComment, type IgMessage } from '../src/instagram.ts';
 import { biz } from './helpers.ts';
 
 const IG: InstagramConfig = { accountId: '1784', token: 'tok', appSecret: 'sec', verifyToken: 'vt', apiBase: 'https://graph.test/v27.0' };
@@ -208,4 +208,45 @@ test('обучение: один раз изучает ответы Алии в 
   assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /изучил ваши ответы в директе/.test(p.text)));
   await t.dm(t.STRANGER, 'Привет');
   assert.equal(examples.at(-1).length, 2);
+});
+
+test('разбор комментариев из вебхука (оба формата Meta)', () => {
+  const fb = parseComments({ object: 'instagram', entry: [{ id: '1784', changes: [
+    { field: 'comments', value: { comment_id: 'c1', text: 'Сколько доставка?', from: { id: CLIENT, username: 'alena' }, media: { id: 'p1' } } },
+    { field: 'mentions', value: { comment_id: 'x' } },
+  ] }] });
+  assert.deepEqual(fb, [{ id: 'c1', text: 'Сколько доставка?', fromId: CLIENT, username: 'alena', mediaId: 'p1', parentId: undefined }]);
+  const ig = parseComments({ object: 'instagram', entry: [{ id: '1784', field: 'comments', value: { id: 'c2', text: 'ок', from: { id: CLIENT } } }] });
+  assert.equal(ig[0].id, 'c2');
+  assert.deepEqual(parseComments({ object: 'instagram', entry: [{ messaging: [] }] }), []);
+});
+
+test('Instagram: комментарий — только черновик, даже в режиме «сам отвечает»; ответ уходит в комментарии', async () => {
+  const t = igSetup('auto');
+  await t.connect({ can_reply: true });
+  t.clear();
+  const c = (id: string, text: string, extra: Partial<IgComment> = {}): IgComment => ({ id, text, fromId: CLIENT, username: 'alena', mediaId: 'p1', ...extra });
+  await t.handleComments([c('c1', 'А сколько идёт доставка?')]);
+  await t.handleComments([c('c1', 'А сколько идёт доставка?')]); // повтор события
+  await t.handleComments([c('c2', '😍😍')]); // реакция: молчим
+  await t.handleComments([c('c3', 'Цена?')]); // для Алии: карточки нет, она видит комментарий в Instagram
+  assert.equal(t.seen.length, 2);
+  assert.equal(t.sent.length, 0, 'публично сам не пишет');
+  const cards = t.calls.filter(x => x.method === 'sendMessage' && /Предлагаю ответить/.test(x.payload.text));
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].payload.text, /@alena под постом \(комментарий/);
+  const data = (cards[0].payload.reply_markup.inline_keyboard.flat() as any[]).find(b => b.callback_data.startsWith('as:send:')).callback_data;
+  await t.cb(t.OWNER, data);
+  assert.equal(t.sent.length, 1);
+  assert.equal(t.sent[0].url, 'https://graph.test/v27.0/c1/replies');
+  assert.deepEqual(t.sent[0].body, { message: 'Доставка 5–15 дней 🙌' });
+});
+
+test('Instagram: Алия сама ответила на комментарий — черновик убирается', async () => {
+  const t = igSetup('draft');
+  await t.connect({ can_reply: true });
+  await t.handleComments([{ id: 'c1', text: 'Сколько доставка?', fromId: CLIENT }]);
+  t.clear();
+  await t.handleComments([{ id: 'r1', text: 'Около 2 недель 🌷', fromId: IG.accountId, parentId: 'c1' }]);
+  assert.ok(t.did('deleteMessage'));
 });

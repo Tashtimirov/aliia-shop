@@ -71,7 +71,59 @@ export function parseWebhook(json: unknown): IgMessage[] {
   return out;
 }
 
+// ---------- Комментарии под постами ----------
+
+export interface IgComment {
+  id: string;
+  text: string;
+  fromId: string;
+  username?: string;
+  mediaId?: string;
+  /** Ответ на другой комментарий */
+  parentId?: string;
+}
+
+interface RawChange { field?: string; value?: {
+  id?: string; comment_id?: string; parent_id?: string; text?: string;
+  from?: { id?: string; username?: string }; media?: { id?: string };
+} }
+
+/** Комментарии из вебхука (поле comments). Понимает оба формата Meta: с changes[] и без */
+export function parseComments(json: unknown): IgComment[] {
+  const w = json as { object?: string; entry?: (RawChange & { changes?: RawChange[] })[] };
+  if (w?.object !== 'instagram') return [];
+  const out: IgComment[] = [];
+  for (const e of w.entry ?? []) {
+    for (const c of e.changes ?? (e.field ? [e] : [])) {
+      const v = c.value;
+      const id = v?.comment_id ?? v?.id;
+      if (c.field !== 'comments' || !v || !id || !v.from?.id) continue;
+      out.push({ id, text: v.text ?? '', fromId: v.from.id, username: v.from.username, mediaId: v.media?.id, parentId: v.parent_id });
+    }
+  }
+  return out;
+}
+
 type Fetch = typeof fetch;
+
+/** Публичный ответ на комментарий (ответ на ответ Instagram сам прикрепит к верхнему комментарию) */
+export async function replyToComment(cfg: InstagramConfig, commentId: string, text: string, f: Fetch = fetch): Promise<string | undefined> {
+  const res = await f(`${cfg.apiBase}/${encodeURIComponent(commentId)}/replies`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.token}` },
+    body: JSON.stringify({ message: clip(text, 2000) }),
+  });
+  const data = await res.json().catch(() => ({})) as { id?: string; error?: { message?: string } };
+  if (!res.ok) throw new Error(`Instagram: ${data.error?.message ?? res.status}`);
+  return data.id;
+}
+
+/** Подпись и ссылка поста: помощнику для контекста, Алие для карточки */
+export async function fetchMedia(cfg: InstagramConfig, mediaId: string, f: Fetch = fetch): Promise<{ caption?: string; permalink?: string }> {
+  const res = await f(`${cfg.apiBase}/${encodeURIComponent(mediaId)}?fields=caption,permalink`, { headers: { authorization: `Bearer ${cfg.token}` } });
+  if (!res.ok) return {};
+  return await res.json().catch(() => ({})) as { caption?: string; permalink?: string };
+}
 
 /** Отправить текст клиенту. Instagram принимает до 1000 байт и только в течение 24 ч после его сообщения */
 export async function sendText(cfg: InstagramConfig, recipientId: string, text: string, f: Fetch = fetch): Promise<string | undefined> {
@@ -170,9 +222,9 @@ export async function fetchOwnAvatar(cfg: InstagramConfig, f: Fetch = fetch): Pr
   return data.profile_picture_url;
 }
 
-/** Подписать аккаунт на вебхуки сообщений (один раз после получения токена) */
+/** Подписать аккаунт на вебхуки сообщений и комментариев (один раз после получения токена) */
 export async function subscribe(cfg: InstagramConfig, f: Fetch = fetch): Promise<string> {
-  const res = await f(`${cfg.apiBase}/${cfg.accountId}/subscribed_apps?subscribed_fields=messages`, {
+  const res = await f(`${cfg.apiBase}/${cfg.accountId}/subscribed_apps?subscribed_fields=messages,comments`, {
     method: 'POST', headers: { authorization: `Bearer ${cfg.token}` },
   });
   return `${res.status} ${await res.text()}`;

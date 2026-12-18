@@ -20,7 +20,7 @@ export function setup(extra: { think?: Think; suggest?: Suggest; review?: Review
   let clock = 1_700_000_000_000;
   const logs: unknown[][] = [];
   const store = new MemoryStore();
-  const { bot, runJobs, handleInstagram, orders } = createBot({ config: { ...config, ...extra.config }, store, now: () => clock, log: (...a) => logs.push(a), think: extra.think, suggest: extra.suggest, review: extra.review, plan: extra.plan, fetch: extra.fetch }, {
+  const { bot, runJobs, handleInstagram, handleComments, orders } = createBot({ config: { ...config, ...extra.config }, store, now: () => clock, log: (...a) => logs.push(a), think: extra.think, suggest: extra.suggest, review: extra.review, plan: extra.plan, fetch: extra.fetch }, {
     botInfo: { id: BOT_ID, is_bot: true, first_name: 'Guard', username: 'aliiabuyer_bot', can_join_groups: true,
       can_read_all_group_messages: true, supports_inline_queries: false, can_connect_to_business: false,
       has_main_web_app: false } as any,
@@ -58,7 +58,7 @@ export function setup(extra: { think?: Think; suggest?: Suggest; review?: Review
   const lastText = () => calls.filter(c => c.method === 'sendMessage').at(-1)?.payload.text as string;
   const clear = () => { calls.length = 0; };
   const pending = (userId: number) => store.get(`pending:${GROUP}:${userId}`, clock);
-  return { bot, handleInstagram, orders, store, pending, calls, msg, pm, join, cb, tick, did, lastText, clear, logs };
+  return { bot, handleInstagram, handleComments, orders, store, pending, calls, msg, pm, join, cb, tick, did, lastText, clear, logs };
 }
 
 export function biz(extra: Parameters<typeof setup>[0] = {}) {

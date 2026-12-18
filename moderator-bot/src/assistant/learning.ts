@@ -26,6 +26,8 @@ export const LESSONS_MAX = 40;
 const EXAMPLES_MAX = 20;
 /** Пара «вопрос клиента → как на самом деле ответила Алия» */
 export interface Example { q: string; a: string }
+const STATS_MAX = 30;
+export type Outcome = 'sent' | 'edited' | 'skipped';
 
 const same = (a: string, b: string) => a.replace(/\s+/g, ' ').trim().toLowerCase() === b.replace(/\s+/g, ' ').trim().toLowerCase();
 
@@ -50,6 +52,18 @@ export function createLearning(store: GuardStore, now: () => number) {
     async examples() { return (await store.get<Example[]>('as:examples', now())) ?? []; },
     async edits() { return (await store.get<Edit[]>('as:edits', now())) ?? []; },
     async clearEdits() { await store.del('as:edits'); },
+
+    /** Что Алия сделала с черновиком: отправила как есть, поправила или ответила сама. Последние 30 */
+    async recordOutcome(o: Outcome) {
+      const list = (await store.get<Outcome[]>('as:stats', now())) ?? [];
+      list.push(o);
+      await store.set('as:stats', list.slice(-STATS_MAX), now() + FOREVER);
+    },
+    async stats() {
+      const list = (await store.get<Outcome[]>('as:stats', now())) ?? [];
+      const sent = list.filter(o => o === 'sent').length;
+      return { total: list.length, sent, share: list.length ? sent / list.length : 0 };
+    },
 
     async lessons() { return (await store.get<string[]>('as:lessons', now())) ?? []; },
     async addLessons(items: string[]) {

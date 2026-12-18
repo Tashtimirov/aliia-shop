@@ -18,7 +18,15 @@ export interface Decision {
  * (вопрос клиента и как она ответила на самом деле), помощник подражает им сразу.
  */
 export interface Learned { notes?: string[]; examples?: { q: string; a: string }[] }
-export type Think = (history: Turn[], clientName?: string, learned?: Learned) => Promise<Decision>;
+/** where: 'comment' — публичный комментарий под постом (в history один комментарий и, возможно, подпись поста) */
+export type Think = (history: Turn[], clientName?: string, learned?: Learned, where?: 'dm' | 'comment') => Promise<Decision>;
+
+const COMMENT_RULES = `Сейчас это не личка, а публичный комментарий под постом Алии в Instagram: ответ увидят все. Правила для комментариев:
+- Одно короткое предложение, тепло, можно с эмодзи. Без личных данных и без реквизитов.
+- Цену, наличие, размеры конкретной вещи и заказ в комментариях не обсуждай: это handoff с пустым reply (Алия ответит в директ).
+- На комплимент или благодарность ответь коротким «спасибо» в стиле Алии.
+- Общие вопросы (как заказать, сроки и способ доставки) — коротко по базе и предложи написать в директ.
+- Если комментарий непонятный, грубый, спам или не по теме — handoff с пустым reply.`;
 
 export const DEFAULT_MODEL = 'claude-opus-5-5';
 
@@ -74,7 +82,7 @@ export function toMessages(history: Turn[], clientName?: string): Anthropic.Beta
 export function claudeBrain(opts: { apiKey: string; model?: string; client?: Anthropic }): Think {
   const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey });
   const model = opts.model || DEFAULT_MODEL;
-  return async (history, clientName, learned) => {
+  return async (history, clientName, learned, where) => {
     const notes = learned?.notes;
     const examples = learned?.examples;
     const messages = toMessages(history, clientName);
@@ -91,6 +99,7 @@ export function claudeBrain(opts: { apiKey: string; model?: string; client?: Ant
         { type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } },
         // Одобренные Алией дополнения: они новее базы и важнее её, если что-то расходится
         ...(examples?.length ? [{ type: 'text' as const, text: `Как Алия недавно отвечала клиентам сама и как переписала черновики помощника (вопрос клиента → её ответ). Это образец: на похожие вопросы отвечай так же по смыслу и тону. Имена и детали конкретных клиентов не переноси:\n${examples.map(e => `- «${e.q}» → «${e.a}»`).join('\n')}` }] : []),
+        ...(where === 'comment' ? [{ type: 'text' as const, text: COMMENT_RULES }] : []),
         ...(notes?.length ? [{ type: 'text' as const, text: `Дополнения к базе ответов (новее базы; если расходятся с ней, верны дополнения):\n${notes.map(n => '- ' + n).join('\n')}` }] : []),
       ],
       output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },

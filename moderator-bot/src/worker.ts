@@ -5,14 +5,14 @@ import { createBot } from './bot.ts';
 import { ALLOWED_UPDATES, COMMANDS } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { D1Store, type D1Database } from './d1Store.ts';
-import { fetchOwnAvatar, parseWebhook, subscribe, verifyChallenge, verifySignature } from './instagram.ts';
+import { fetchOwnAvatar, parseComments, parseWebhook, subscribe, verifyChallenge, verifySignature } from './instagram.ts';
 import { PRIVACY_HTML } from './privacy.ts';
 import { handleCrm } from './orders/crm.ts';
 
 export interface Env { DB: D1Database; GUARD_BOT_TOKEN?: string; [key: string]: unknown }
 
 type Created = ReturnType<typeof createBot>;
-let cached: { token: string; store: D1Store; origin?: string; orders: Created['orders']; secret: string; bot: Created['bot']; runJobs: Created['runJobs']; handleInstagram: Created['handleInstagram']; config: ReturnType<typeof loadConfig>; handle: (r: Request) => Promise<Response> } | null = null;
+let cached: { token: string; store: D1Store; origin?: string; orders: Created['orders']; secret: string; bot: Created['bot']; runJobs: Created['runJobs']; handleInstagram: Created['handleInstagram']; handleComments: Created['handleComments']; config: ReturnType<typeof loadConfig>; handle: (r: Request) => Promise<Response> } | null = null;
 
 /** Секрет вебхука выводится из токена: чужие запросы на /tg отклоняются, настраивать ничего не нужно */
 async function secretFor(token: string) {
@@ -27,9 +27,9 @@ async function get(env: Env) {
     const strEnv = Object.fromEntries(Object.entries(env).filter(([, v]) => typeof v === 'string')) as Record<string, string>;
     const config = loadConfig(strEnv);
     const store = new D1Store(env.DB);
-    const { bot, runJobs, handleInstagram, orders } = createBot({ config, store });
+    const { bot, runJobs, handleInstagram, handleComments, orders } = createBot({ config, store });
     const secret = await secretFor(token);
-    cached = { token, store, orders, secret, bot, runJobs, handleInstagram, config, handle: webhookCallback(bot, 'cloudflare-mod', { secretToken: secret }) };
+    cached = { token, store, orders, secret, bot, runJobs, handleInstagram, handleComments, config, handle: webhookCallback(bot, 'cloudflare-mod', { secretToken: secret }) };
   }
   return cached;
 }
@@ -94,7 +94,7 @@ export default {
       let json: unknown;
       try { json = JSON.parse(body); } catch { return text('bad json', 400); }
       // Meta ждёт ответа быстро, а Claude думает несколько секунд: обрабатываем после ответа
-      const work = g.handleInstagram(parseWebhook(json)).catch(err => console.log('Instagram: ошибка', (err as Error).message));
+      const work = Promise.all([g.handleInstagram(parseWebhook(json)), g.handleComments(parseComments(json))]).catch(err => console.log('Instagram: ошибка', (err as Error).message));
       if (ctx) ctx.waitUntil(work); else await work;
       return text('ok');
     }

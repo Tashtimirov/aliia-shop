@@ -11,7 +11,7 @@ import { DEFAULT_PRICING, findThb, fmtThb, priceRub } from './orders/pricing.ts'
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
 import { claudePlan, type Plan } from './content/plan.ts';
-import { sendImage, fetchHistory, fetchRecentPairs, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
+import { sendImage, fetchHistory, fetchMedia, fetchRecentPairs, fetchProfile, replyToComment, sendText as sendInstagram, type IgComment, type IgMessage } from './instagram.ts';
 
 export interface Deps {
   config: Config;
@@ -224,13 +224,16 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   const ig = config.instagram;
 
   /** Куда отправлять ответ: личка Telegram через Business или директ Instagram */
-  type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string };
+  type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string } | { kind: 'igc'; commentId: string };
   interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string; /** расчёт по цене в батах из сообщения клиента */ calc?: number; /** заказ клиента из CRM */ orderId?: number }
-  const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : igKey(t.userId));
+  const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : t.kind === 'ig' ? igKey(t.userId) : `igc:${t.commentId}`);
 
   async function sendTo(t: Target, text: string) {
     if (t.kind === 'tg') {
       await bot.api.sendMessage(t.chatId, text, { business_connection_id: t.connId });
+    } else if (t.kind === 'igc') {
+      if (!ig) throw new Error('Instagram не настроен');
+      await replyToComment(ig, t.commentId, text, deps.fetch);
     } else {
       if (!ig) throw new Error('Instagram не настроен');
       await store.set(`ig:out:${t.userId}`, text, now() + 10 * 60_000); // чтобы эхо своего ответа не приняли за Алию
@@ -238,6 +241,9 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
     await assistant!.onSent(keyOf(t), text);
   }
+
+  const failHint = (t: Target) => t.kind === 'tg' ? 'Разрешите боту «Отвечать на сообщения» в Telegram Business.'
+    : t.kind === 'igc' ? 'Instagram не принял ответ (комментарий удалён или скрыт).' : 'Instagram не принял ответ (прошло больше 24 ч или токен устарел).';
 
   /** Алия сама написала клиенту. Если перед этим она нажала «Отвечу сама», её ответ — правка черновика */
   async function ownReply(ck: string, text: string) {
@@ -289,7 +295,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
     const quote = `<blockquote>${esc(m.text.slice(0, 500))}${m.text.length > 500 ? '…' : ''}</blockquote>`;
 
-    if (mode === 'auto' && m.canAutoSend) {
+    if (mode === 'auto' && m.canAutoSend && await autoAllowed(ck)) {
       if (res.text) await sendTo(m.target, res.text).catch(err => log('Помощник: не отправил', (err as Error).message));
       if (res.kind === 'handoff') {
         await bot.api.sendMessage(m.ownerChatId,
@@ -337,6 +343,83 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await store.set(`as:last:${ck}`, { ...draft, id }, now() + ttl);
     // Ответ Алии на карточку (reply) тоже считается её вариантом ответа клиенту
     if (draft.cardId) await store.set(`as:card:${m.ownerChatId}:${draft.cardId}`, id, now() + ttl);
+  }
+
+  /**
+   * Осторожность в режиме «сам отвечает»: не больше 3 автоответов одному клиенту и 20 всем за час.
+   * Сверх этого — обычный черновик Алие. Так бот не выглядит для Instagram как массовая рассылка.
+   */
+  async function autoAllowed(ck: string) {
+    const HOUR = 3600_000;
+    if (await store.hit(`as:auto:${ck}`, now(), HOUR) > 3) return false;
+    if (await store.hit('as:auto:all', now(), HOUR) > 20) return false;
+    return true;
+  }
+
+  /** Учёт, как Алия обходится с черновиками. Когда почти всё уходит без правок, бот один раз предлагает автоответ */
+  async function outcome(o: 'sent' | 'edited' | 'skipped', ownerChatId: number) {
+    await learning.recordOutcome(o);
+    if (o !== 'sent' || !assistant || await assistant.getMode() !== 'draft') return;
+    const st = await learning.stats();
+    if (st.total < 20 || st.share < 0.9 || await store.get('as:autooffer', now())) return;
+    await store.set('as:autooffer', 1, now() + 30 * DAY_MS);
+    await bot.api.sendMessage(ownerChatId,
+      `🤖 Из последних ${st.total} черновиков вы отправили без правок ${st.sent}. Хотите, чтобы на такие частые вопросы помощник отвечал сам?\n\nЗаказы, цены конкретных вещей и всё необычное он по-прежнему оставит вам, а на комментарии будет только предлагать черновики. Вернуть черновики можно в любой момент командой /assistant.`,
+      { reply_markup: new InlineKeyboard().text('🤖 Да, пусть отвечает сам', 'as:mode:auto').row().text('Пока нет', 'as:autono') }).catch(() => {});
+  }
+  bot.callbackQuery('as:autono', async ctx => {
+    await ctx.answerCallbackQuery({ text: 'Хорошо, остаются черновики' });
+    await ctx.editMessageReplyMarkup().catch(() => {});
+  });
+
+  /** Показать Алие черновик с кнопками. Возвращает false, если карточку отправить не удалось */
+  async function draftCard(ownerChatId: number, target: Target, q: string, text: string, headHtml: string, ttl: number, sendLabel = '✅ Отправить') {
+    const id = Math.random().toString(36).slice(2, 10);
+    const draft: Draft = { target, text, ownerChatId, q };
+    try {
+      const card = await bot.api.sendMessage(ownerChatId,
+        `${headHtml}<blockquote>${esc(q.slice(0, 500))}${q.length > 500 ? '…' : ''}</blockquote>\nПредлагаю ответить:\n<blockquote>${esc(text)}</blockquote>`,
+        { parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+          reply_markup: new InlineKeyboard().text(sendLabel, `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row().text('✋ Отвечу сама', `as:skip:${id}`) });
+      draft.cardId = card.message_id;
+    } catch (err) {
+      log('Помощник: не отправил черновик', (err as Error).message);
+      return false;
+    }
+    const ck = keyOf(target);
+    await store.set(`as:d:${id}`, draft, now() + ttl);
+    await store.set(`as:last:${ck}`, { ...draft, id }, now() + ttl);
+    // Ответ Алии на карточку (reply) тоже считается её вариантом ответа клиенту
+    if (draft.cardId) await store.set(`as:card:${ownerChatId}:${draft.cardId}`, id, now() + ttl);
+    return true;
+  }
+
+  /** Комментарии под постами: только черновики, публично помощник сам никогда не пишет */
+  async function handleComments(comments: IgComment[]) {
+    if (!assistant || !ig) return;
+    const owner = await ownerChat();
+    for (const c of comments) {
+      if (c.fromId === ig.accountId) {
+        // Алия ответила на комментарий сама: черновик к нему больше не нужен
+        const old = c.parentId ? await store.get<Draft & { id: string }>(`as:last:igc:${c.parentId}`, now()) : null;
+        if (old) {
+          if (old.cardId) await bot.api.deleteMessage(old.ownerChatId, old.cardId).catch(() => {});
+          await store.del(`as:last:igc:${c.parentId}`);
+          await store.del(`as:d:${old.id}`);
+        }
+        continue;
+      }
+      if (await store.get(`igc:seen:${c.id}`, now())) continue;
+      await store.set(`igc:seen:${c.id}`, 1, now() + 7 * DAY_MS);
+      if (owner === null) { log('Instagram: не знаю чат Алии для черновиков'); continue; }
+      const media = c.mediaId ? await fetchMedia(ig, c.mediaId, deps.fetch).catch(() => ({} as { caption?: string; permalink?: string })) : {};
+      const res = await assistant.onComment(c.text, c.username, media.caption);
+      log('Помощник: комментарий', { result: res.kind, why: res.kind === 'skip' ? res.why : undefined });
+      if (res.kind !== 'reply') continue; // цены, заказы и всё непонятное Алия и так видит в Instagram
+      const who = c.username ? `@${esc(c.username)}` : 'Кто-то';
+      const where = media.permalink ? `<a href="${esc(media.permalink)}">под постом</a>` : 'под постом';
+      await draftCard(owner, { kind: 'igc', commentId: c.id }, c.text, res.text, `💬 ${who} ${where} (комментарий, ответ увидят все):`, 3 * DAY_MS, '✅ Ответить в комментариях');
+    }
   }
 
   async function assistTelegram(connId: string, biz: Biz, msg: Message) {
@@ -393,16 +476,18 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (ctx.match[1] === 'skip') {
       // Её собственный ответ в этом чате тоже научит помощника (см. ownReply)
       await store.set(`as:skipped:${keyOf(d.target)}`, { q: d.q ?? '', draft: d.text }, now() + 3 * 3600_000);
+      await outcome('skipped', d.ownerChatId);
       await ctx.answerCallbackQuery({ text: 'Хорошо, отвечаете сами' });
       return ctx.deleteMessage().catch(() => {});
     }
     try {
       await sendTo(d.target, d.text);
       await ctx.answerCallbackQuery({ text: 'Отправлено ✅' });
+      await outcome('sent', d.ownerChatId);
       await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text('✅ Отправлено', 'as:noop') }).catch(() => {});
     } catch (err) {
       log('Помощник: не отправил', (err as Error).message);
-      const hint = d.target.kind === 'tg' ? 'Разрешите боту «Отвечать на сообщения» в Telegram Business.' : 'Instagram не принял ответ (прошло больше 24 ч или токен устарел).';
+      const hint = failHint(d.target);
       await ctx.answerCallbackQuery({ text: `Не получилось отправить. ${hint}`, show_alert: true });
     }
   });
@@ -612,10 +697,11 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       await sendTo(d.target, text);
     } catch (err) {
       log('Помощник: не отправил вариант Алии', (err as Error).message);
-      const hint = d.target.kind === 'tg' ? 'Разрешите боту «Отвечать на сообщения» в Telegram Business.' : 'Instagram не принял ответ (прошло больше 24 ч или токен устарел).';
+      const hint = failHint(d.target);
       return ctx.reply(`Не получилось отправить. ${hint}`);
     }
     await learning.logEdit({ q: d.q ?? '', draft: d.text, final: text });
+    await outcome('edited', chatId);
     await store.del(`as:d:${id}`);
     await store.del(`as:last:${keyOf(d.target)}`);
     if (d.cardId) await bot.api.editMessageReplyMarkup(chatId, d.cardId, { reply_markup: new InlineKeyboard().text('✅ Отправлен ваш вариант', 'as:noop') }).catch(() => {});
@@ -624,16 +710,18 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   const canManage = async (userId: number) => config.trustedIds.includes(userId) || !!(await store.get(`owner:${userId}`, now()));
 
-  function modeCard(mode: Mode) {
+  async function modeCard(mode: Mode) {
+    const st = await learning.stats();
+    const stat = st.total ? `\n\nИз последних ${st.total} черновиков без правок отправлено ${st.sent} (${Math.round(st.share * 100)}%).` : '';
     const kb = new InlineKeyboard();
     for (const m of MODES) kb.text((m === mode ? '• ' : '') + MODE_TITLES[m].split(':')[0], `as:mode:${m}`).row();
-    return { text: `ИИ-помощник в личке: ${MODE_TITLES[mode]}\n\nОн отвечает только на частые вопросы по вашей базе ответов. Заказы, цены конкретных вещей, торг и всё необычное оставляет вам. Если вы сами написали клиенту, помощник молчит в этом чате ${config.assistantPauseHours} ч.`, kb };
+    return { text: `ИИ-помощник в личке: ${MODE_TITLES[mode]}\n\nОн отвечает только на частые вопросы по вашей базе ответов. Заказы, цены конкретных вещей, торг и всё необычное оставляет вам. Если вы сами написали клиенту, помощник молчит в этом чате ${config.assistantPauseHours} ч. На комментарии он всегда только предлагает черновики.${stat}`, kb };
   }
 
   bot.chatType('private').command('assistant', async ctx => {
     if (!await canManage(ctx.from.id)) return;
     if (!assistant) return ctx.reply('Помощник не настроен: нужен секрет ANTHROPIC_API_KEY в настройках воркера.');
-    const c = modeCard(await assistant.getMode());
+    const c = await modeCard(await assistant.getMode());
     return ctx.reply(c.text, { reply_markup: c.kb });
   });
 
@@ -641,8 +729,9 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (!assistant || !await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
     const mode = ctx.match[1] as Mode;
     await assistant.setMode(mode);
-    const c = modeCard(mode);
-    await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
+    const c = await modeCard(mode);
+    if (/Хотите, чтобы на такие/.test(ctx.callbackQuery.message?.text ?? '')) await ctx.editMessageText(`${MODE_TITLES[mode]}. Вернуть черновики: /assistant`).catch(() => {});
+    else await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
     return ctx.answerCallbackQuery({ text: 'Готово' });
   });
 
@@ -1047,5 +1136,5 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   }
 
-  return { bot, runJobs, handleInstagram, orders: orders.actions, content };
+  return { bot, runJobs, handleInstagram, handleComments, orders: orders.actions, content };
 }

@@ -109,6 +109,28 @@ export function createAssistant(deps: AssistantDeps) {
       return { kind: 'reply', text: d.reply, reason: d.reason };
     },
 
+    /**
+     * Комментарий под постом. Отдельно от лички: без истории, своё правило «цены и заказы — в директ».
+     * Ответ на комментарий всегда только черновиком, даже в режиме «сам отвечает» (это решает bot.ts).
+     */
+    async onComment(text: string, username?: string, caption?: string): Promise<Outcome> {
+      if (await getMode() === 'off') return { kind: 'skip', why: 'off' };
+      const clean = text.trim();
+      if (!clean) return { kind: 'skip', why: 'empty' };
+      if (isReaction(clean)) return { kind: 'skip', why: 'reaction' };
+      const turns: Turn[] = [];
+      if (caption?.trim()) turns.push({ role: 'aliia', text: `Подпись поста: ${caption.trim().slice(0, 1000)}` });
+      turns.push({ role: 'client', text: clean.slice(0, 1000) });
+      try {
+        const d = await deps.think(turns, username, await learned(), 'comment');
+        if (d.action === 'handoff' || !d.reply) return { kind: 'handoff', text: '', reason: d.reason };
+        return { kind: 'reply', text: d.reply, reason: d.reason };
+      } catch (err) {
+        log('Помощник: ошибка Claude (комментарий)', (err as Error).message);
+        return { kind: 'skip', why: 'error' };
+      }
+    },
+
     /** Алия написала в чат сама: запомнить и не мешать ей */
     async onOwnerMessage(chat: string, text: string) {
       if (text.trim()) await remember(chat, { role: 'aliia', text: text.trim().slice(0, 2000) });
