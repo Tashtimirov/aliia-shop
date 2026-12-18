@@ -236,3 +236,59 @@ test('заготовки: кнопка отправляет текст клие�
   await t.cb(t.OWNER, pay);
   assert.ok(t.did('sendMessage', p => p.business_connection_id === t.CONN && /карту 0000/.test(p.text)));
 });
+
+test('расчёт цены: клиент назвал цену в батах — в карточке рубли, клиенту только по кнопке', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.dm(t.STRANGER, 'Сколько будет кофта за 1490 бат?');
+  const card = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!;
+  assert.match(card.payload.text, /1\s490 бат ≈ <b>5\.820₽<\/b> без доставки/);
+  assert.ok(!sentAsAliia(t, /./));
+  await t.cb(t.OWNER, callbackData(t, 'as:calc:'));
+  assert.ok(sentAsAliia(t, /примерно 5\.820₽ без доставки/));
+
+  await t.pm(t.OWNER_CHAT, '/calc 1490', { entities: [{ type: 'bot_command', offset: 0, length: 5 }] });
+  assert.match(t.lastText(), /5\.820₽/);
+});
+
+test('таблицы размеров: Алия добавляет фото, на вопрос о размере кнопка отправляет таблицу клиенту', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.pm(t.OWNER_CHAT, '/sizes', { entities: [{ type: 'bot_command', offset: 0, length: 6 }] });
+  await t.cb(t.OWNER, 'as:szadd');
+  const photo = (caption: string, n: number) => t.bot.handleUpdate({ update_id: 70_000 + n, message: { message_id: 70_000 + n, date: 0,
+    chat: { id: t.OWNER_CHAT, type: 'private', first_name: 'A' }, from: { id: t.OWNER, is_bot: false, first_name: 'A' },
+    photo: [{ file_id: `chart${n}`, file_unique_id: `u${n}`, width: 9, height: 9 }], caption } } as any);
+  await photo('Uniqlo брюки на флисе женские', 1);
+  await photo('Пуховики Uniqlo', 2);
+  assert.match(t.lastText(), /Сохранила таблицу «Пуховики Uniqlo»/);
+  assert.ok(!t.calls.some(c => c.method === 'sendMessage' && /Ваш заказ/.test(c.payload.text ?? '')), 'фото не ушло в корзину заказа');
+
+  t.clear();
+  await t.dm(t.STRANGER, 'Какой размер брюк брать на рост 170?');
+  const kb = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!.payload.reply_markup.inline_keyboard.flat() as any[];
+  const sz = kb.filter(b => b.callback_data.startsWith('as:sz:'));
+  assert.equal(sz[0].text, '📏 Uniqlo брюки на флисе женские', 'сначала подходящая по названию');
+  await t.cb(t.OWNER, sz[0].callback_data);
+  assert.ok(t.did('sendPhoto', p => p.business_connection_id === t.CONN && p.chat_id === t.STRANGER && p.photo === 'chart1'));
+
+  t.clear();
+  await t.dm(777, 'Сколько доставка?');
+  const kb2 = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!.payload.reply_markup.inline_keyboard.flat() as any[];
+  assert.ok(!kb2.some(b => b.callback_data.startsWith('as:sz:')), 'не к вопросу о размере — без таблиц');
+});
+
+test('«где посылка»: в карточке заказ клиента из CRM, трек уходит по кнопке', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.store.set('ord:seq', 2, 2e12);
+  await t.store.set('ord:1', { id: 1, userId: t.STRANGER, name: 'A', items: [], status: 'shipped', track: '1234567890', createdAt: 1 }, 2e12);
+  await t.store.set('ord:2', { id: 2, userId: 999, name: 'B', items: [], status: 'paid', createdAt: 2 }, 2e12);
+  t.clear();
+  await t.dm(t.STRANGER, 'Здравствуйте, где моя посылка?');
+  const card = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!;
+  assert.match(card.payload.text, /Заказ №1: 📦 отправлен, трек <code>1234567890<\/code>/);
+  await t.cb(t.OWNER, callbackData(t, 'as:trk:'));
+  assert.ok(sentAsAliia(t, /Трек-номер: 1234567890\nОтследить: https:\/\/www\.cdek\.ru\/ru\/tracking\?order_id=1234567890/));
+});

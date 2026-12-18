@@ -6,11 +6,12 @@ import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { claudeLessons, createLearning, type Suggest } from './assistant/learning.ts';
-import { registerOrders } from './orders/orders.ts';
+import { registerOrders, STATUS_TITLES, type Order } from './orders/orders.ts';
+import { DEFAULT_PRICING, findThb, fmtThb, priceRub } from './orders/pricing.ts';
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
 import { claudePlan, type Plan } from './content/plan.ts';
-import { fetchHistory, fetchRecentPairs, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
+import { sendImage, fetchHistory, fetchRecentPairs, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
   config: Config;
@@ -216,6 +217,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   const think = deps.think ?? (config.anthropicApiKey ? claudeBrain({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const assistant = think ? createAssistant({ store, think, now, log, defaultMode: config.assistantMode, pauseHours: config.assistantPauseHours }) : null;
   const learning = createLearning(store, now);
+  const pricing = config.orderPricing ?? DEFAULT_PRICING;
   const suggest = deps.suggest ?? (config.anthropicApiKey ? claudeLessons({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const chatKey = (connId: string, chatId: number) => `tg:${connId}:${chatId}`;
   const igKey = (userId: string) => `ig:${userId}`;
@@ -223,7 +225,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   /** Куда отправлять ответ: личка Telegram через Business или директ Instagram */
   type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string };
-  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string }
+  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string; /** расчёт по цене в батах из сообщения клиента */ calc?: number; /** заказ клиента из CRM */ orderId?: number }
   const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : igKey(t.userId));
 
   async function sendTo(t: Target, text: string) {
@@ -301,15 +303,28 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
     const id = Math.random().toString(36).slice(2, 10);
     const draft: Draft = { target: m.target, text: res.kind === 'reply' ? res.text : '', ownerChatId: m.ownerChatId, q: m.text };
+    // Клиент назвал цену в батах: считаем рубли по той же формуле, что и бот заказов. Клиенту уходит только по кнопке Алии
+    const thb = findThb(m.text);
+    if (thb && thb >= 50) draft.calc = priceRub(thb, pricing);
+    // «Где посылка?»: заказ этого клиента из бота (Telegram id совпадает), трек уходит клиенту только по кнопке Алии
+    const parcel = m.target.kind === 'tg' && PARCEL_Q.test(m.text) ? await lastOrderOf(m.target.chatId) : null;
+    if (parcel) draft.orderId = parcel.id;
+    const parcelLine = parcel ? `\n📦 Заказ №${parcel.id}: ${STATUS_TITLES[parcel.status]}${parcel.track ? `, трек <code>${esc(parcel.track)}</code>` : ''}.` : '';
+    const calcLine = parcelLine + (draft.calc ? `\n💱 ${fmtThb(thb!)} ≈ <b>${rub(draft.calc)}</b> без доставки (курс ${pricing.thbRub}, комиссия ${pricing.commissionPct}%).` : '');
     try {
       const kb = new InlineKeyboard();
       if (res.kind === 'reply') kb.text('✅ Отправить', `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row();
+      if (draft.calc) kb.text('💱 Отправить расчёт', `as:calc:${id}`).row();
+      if (parcel?.track) kb.text('📦 Отправить трек', `as:trk:${id}`).row();
+      const charts = await chartsFor(m.text);
+      for (const c of charts) kb.text(`📏 ${c.label}`.slice(0, 40), `as:sz:${c.id}:${id}`);
+      if (charts.length) kb.row();
       await templateRow(kb, id);
       kb.row().text(res.kind === 'reply' ? '✋ Отвечу сама' : '✋ Убрать', `as:skip:${id}`);
       const card = await bot.api.sendMessage(m.ownerChatId,
         res.kind === 'reply'
-          ? `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`
-          : `🙋 ${m.whoHtml}: ${esc(res.reason || 'вопрос для вас')}${quote}\nОтветьте сами или отправьте заготовку кнопкой.`,
+          ? `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>${calcLine}`
+          : `🙋 ${m.whoHtml}: ${esc(res.reason || 'вопрос для вас')}${quote}${calcLine}\nОтветьте сами или отправьте заготовку кнопкой.`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: kb });
       draft.cardId = card.message_id;
     } catch (err) {
@@ -392,6 +407,125 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   });
   bot.callbackQuery('as:noop', ctx => ctx.answerCallbackQuery());
+
+  // ---------- Таблицы размеров: Алия один раз присылает фото, помощник предлагает нужную к вопросу о размере ----------
+  interface Chart { id: string; label: string; fileId: string }
+  const charts = async () => (await store.get<Chart[]>('sz:list', now())) ?? [];
+  const SIZE_Q = /размер|рост|замер|параметр|сетк|какой брать|маломер|большемер|\b(xs|s|m|l|xl|xxl)\b/i;
+  const words = (s: string) => s.toLowerCase().match(/[a-zа-яё]{4,}/g)?.map(w => w.slice(0, 5)) ?? [];
+  /** До трёх таблиц к вопросу о размере: сначала те, чьё название похоже на вопрос */
+  async function chartsFor(q: string) {
+    if (!SIZE_Q.test(q)) return [];
+    const qw = new Set(words(q));
+    return (await charts()).map(c => ({ c, score: words(c.label).filter(w => qw.has(w)).length }))
+      .sort((a, b) => b.score - a.score).slice(0, 3).map(x => x.c);
+  }
+  async function sendChart(t: Target, c: Chart) {
+    if (t.kind === 'tg') return void await bot.api.sendPhoto(t.chatId, c.fileId, { business_connection_id: t.connId });
+    if (t.kind !== 'ig' || !ig) throw new Error('Не поддерживается');
+    // Instagram берёт картинку по ссылке: отдаём её через воркер по случайному адресу
+    const origin = await store.get<string>('crm:origin', now());
+    if (!origin) throw new Error('Не знаю адрес воркера');
+    let token = await store.get<string>(`sz:tok:${c.id}`, now());
+    if (!token) { token = crypto.randomUUID().replace(/-/g, ''); await store.set(`sz:tok:${c.id}`, token, now() + 365 * DAY_MS); await store.set(`media:${token}`, c.fileId, now() + 365 * DAY_MS); }
+    await sendImage(ig, t.userId, `${origin}/m/${token}.jpg`, deps.fetch);
+  }
+
+  bot.callbackQuery(/^as:sz:(\w+):(\w+)$/, async ctx => {
+    const c = (await charts()).find(x => x.id === ctx.match[1]);
+    const d = await store.get<Draft>(`as:d:${ctx.match[2]}`, now());
+    if (!c || !d) return ctx.answerCallbackQuery({ text: 'Карточка устарела, ответьте в самом мессенджере' });
+    try {
+      await sendChart(d.target, c);
+      await ctx.answerCallbackQuery({ text: `Отправлено: ${c.label}` });
+    } catch (err) {
+      log('Помощник: не отправил таблицу', (err as Error).message);
+      await ctx.answerCallbackQuery({ text: 'Не получилось отправить. Отправьте таблицу в самом мессенджере.', show_alert: true });
+    }
+  });
+
+  async function sizesCard() {
+    const list = await charts();
+    const kb = new InlineKeyboard();
+    list.forEach((c, i) => { kb.text(`🗑 ${i + 1}`, `as:szdel:${c.id}`); if (i % 5 === 4) kb.row(); });
+    kb.row().text('➕ Добавить таблицу', 'as:szadd');
+    return { text: `📏 Таблицы размеров. На вопрос о размере помощник добавит в карточку кнопку с подходящей таблицей, а вы отправите её клиенту одним нажатием.\n\n${list.length ? list.map((c, i) => `${i + 1}. ${c.label}`).join('\n') : 'Пока таблиц нет.'}`, kb };
+  }
+  bot.chatType('private').command('sizes', async ctx => {
+    if (!await canManage(ctx.from.id)) return;
+    const c = await sizesCard();
+    return ctx.reply(c.text, { reply_markup: c.kb });
+  });
+  bot.callbackQuery('as:szadd', async ctx => {
+    if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    await store.set(`sz:adding:${ctx.from.id}`, 1, now() + 3600_000);
+    await ctx.answerCallbackQuery();
+    await ctx.reply('Пришлите фото или скриншот таблицы, в подписи напишите, что это, например: «Uniqlo брюки на флисе, женские». Можно несколько подряд, каждое со своей подписью.');
+  });
+  bot.callbackQuery(/^as:szdel:(\w+)$/, async ctx => {
+    if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    await store.set('sz:list', (await charts()).filter(c => c.id !== ctx.match[1]), now() + 10 * 365 * DAY_MS);
+    const c = await sizesCard();
+    await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
+    return ctx.answerCallbackQuery({ text: 'Убрано' });
+  });
+  // Фото таблицы от Алии. Должно стоять раньше приёма заказов: иначе фото ушло бы в корзину
+  bot.chatType('private').on('message:photo', async (ctx, next) => {
+    if (!await store.get(`sz:adding:${ctx.from.id}`, now()) || !await canManage(ctx.from.id)) return next();
+    await store.set(`sz:adding:${ctx.from.id}`, 1, now() + 3600_000);
+    const list = await charts();
+    if (list.length >= 15) return ctx.reply('Таблиц уже 15, уберите лишние в /sizes.');
+    const label = (ctx.msg.caption ?? '').trim().slice(0, 60) || `Таблица ${list.length + 1}`;
+    list.push({ id: Math.random().toString(36).slice(2, 8), label, fileId: ctx.msg.photo.at(-1)!.file_id });
+    await store.set('sz:list', list, now() + 10 * 365 * DAY_MS);
+    return ctx.reply(`Сохранила таблицу «${label}» ✅ Ещё одну? Просто пришлите следующее фото. Список: /sizes`);
+  });
+
+  // ---------- «Где посылка?»: трек из заказа в CRM ----------
+  const PARCEL_Q = /трек|посылк|где (мой |наш )?заказ|когда (придет|придёт|приедет|отправ)|отправили|отслед/i;
+  async function lastOrderOf(userId: number): Promise<Order | null> {
+    const seq = (await store.get<number>('ord:seq', now())) ?? 0;
+    const keys = Array.from({ length: Math.min(seq, 3000) }, (_, i) => `ord:${seq - i}`);
+    const map = await store.getMany<Order>(keys, now());
+    return [...map.values()].filter(o => o.userId === userId && o.status !== 'cancelled').sort((a, b) => b.id - a.id)[0] ?? null;
+  }
+  const trackText = (o: Order) => `Ваш заказ отправлен 📦\nТрек-номер: ${o.track}${/^\d{8,14}$/.test(o.track ?? '') ? `\nОтследить: https://www.cdek.ru/ru/tracking?order_id=${o.track}` : ''}`;
+  bot.callbackQuery(/^as:trk:(\w+)$/, async ctx => {
+    const d = await store.get<Draft>(`as:d:${ctx.match[1]}`, now());
+    const o = d?.orderId ? await store.get<Order>(`ord:${d.orderId}`, now()) : null;
+    if (!d || !o?.track) return ctx.answerCallbackQuery({ text: 'Карточка устарела, ответьте в самом мессенджере' });
+    try {
+      await sendTo(d.target, trackText(o));
+      await ctx.answerCallbackQuery({ text: 'Трек отправлен' });
+    } catch (err) {
+      log('Помощник: не отправил трек', (err as Error).message);
+      await ctx.answerCallbackQuery({ text: 'Не получилось отправить. Ответьте в самом мессенджере.', show_alert: true });
+    }
+  });
+
+  /** Цена как пишет Алия: 5.810₽ */
+  const rub = (n: number) => `${n.toLocaleString('ru-RU').replace(/\s/g, '.')}₽`;
+  const calcText = (n: number) => `По этой цене выйдет примерно ${rub(n)} без доставки. Точную сумму подтвержу, когда проверю наличие 🙂`;
+
+  bot.callbackQuery(/^as:calc:(\w+)$/, async ctx => {
+    const d = await store.get<Draft>(`as:d:${ctx.match[1]}`, now());
+    if (!d?.calc) return ctx.answerCallbackQuery({ text: 'Карточка устарела, ответьте в самом мессенджере' });
+    try {
+      await sendTo(d.target, calcText(d.calc));
+      await ctx.answerCallbackQuery({ text: `Отправлено: ≈ ${rub(d.calc)}` });
+    } catch (err) {
+      log('Помощник: не отправил расчёт', (err as Error).message);
+      await ctx.answerCallbackQuery({ text: 'Не получилось отправить. Ответьте в самом мессенджере.', show_alert: true });
+    }
+  });
+
+  // Калькулятор для Алии: «/calc 1490» → сколько это в рублях для клиента
+  bot.chatType('private').command('calc', async ctx => {
+    if (!await canManage(ctx.from.id)) return;
+    const n = findThb(ctx.match + ' бат');
+    if (!n) return ctx.reply('Напишите цену в батах, например: /calc 1490');
+    return ctx.reply(`${fmtThb(n)} ≈ ${rub(priceRub(n, pricing))} без доставки (курс ${pricing.thbRub}, комиссия ${pricing.commissionPct}%, минимум ${pricing.commissionMinRub}₽).`);
+  });
 
   bot.callbackQuery(/^as:tpl:(\w+):(\w+)$/, async ctx => {
     const [, key, id] = ctx.match;

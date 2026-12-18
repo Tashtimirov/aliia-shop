@@ -65,6 +65,16 @@ export default {
       if (g.origin !== url.origin) { g.origin = url.origin; await g.store.set('crm:origin', url.origin, Date.now() + 3650 * 24 * 3600_000); }
       return g.handle(req);
     }
+    // Картинки для Instagram (таблицы размеров): Meta забирает их по ссылке. Адрес случайный, файл берём из Telegram
+    const media = url.pathname.match(/^\/m\/([0-9a-f]{32})\.jpg$/);
+    if (media) {
+      const fileId = await g.store.get<string>(`media:${media[1]}`, Date.now());
+      if (!fileId) return text('not found', 404);
+      const info = await fetch(`https://api.telegram.org/bot${g.token}/getFile?file_id=${encodeURIComponent(fileId)}`).then(r => r.json() as Promise<{ ok: boolean; result?: { file_path?: string } }>).catch(() => null);
+      if (!info?.ok || !info.result?.file_path) return text('not found', 404);
+      const file = await fetch(`https://api.telegram.org/file/bot${g.token}/${info.result.file_path}`);
+      return new Response(file.body, { headers: { 'content-type': 'image/jpeg', 'cache-control': 'public, max-age=86400' } });
+    }
     const crm = await handleCrm(req, url, {
       store: g.store, now: Date.now, botToken: g.token, actions: g.orders,
       pricing: g.config.orderPricing, realRate: g.config.realRate, goalThb: g.config.goalThb,

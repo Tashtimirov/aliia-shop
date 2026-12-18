@@ -10,6 +10,8 @@ export const COMMANDS: { scope: BotCommandScope; commands: BotCommand[] }[] = [
     { command: 'content', description: 'Статистика постов и сторис Instagram (для Алии)' },
     { command: 'plan', description: 'Контент-план на неделю (для Алии)' },
     { command: 'assistant', description: 'ИИ-помощник в личке: включить или выключить' },
+    { command: 'sizes', description: 'Таблицы размеров для ответов клиентам' },
+    { command: 'calc', description: 'Посчитать цену в рублях: /calc 1490' },
     { command: 'templates', description: 'Заготовки: условия, данные, таможня, реквизиты' },
     { command: 'lessons', description: 'Чему помощник научился по вашим правкам' },
     { command: 'id', description: 'Узнать свой Telegram id' },
