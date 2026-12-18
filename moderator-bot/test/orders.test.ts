@@ -197,3 +197,39 @@ test('иконка приложения: аватарка Instagram, иначе 
   const { avatarUrl, ...plain } = deps;
   assert.equal((await icon('/crm/icon-192.png', { ...plain, store: new MemoryStore() }))!.headers.get('content-type'), 'image/png');
 });
+
+test('CRM: кнопка в Telegram, вход по подписи Telegram без ссылок и кодов', async () => {
+  const { handleCrm, verifyInitData } = await import('../src/orders/crm.ts');
+  const { createHmac } = await import('node:crypto');
+  const TOKEN = '123:abc', NOW = 1_700_000_000_000;
+  const sign = (userId: number, authSec = NOW / 1000) => {
+    const p = new URLSearchParams({ auth_date: String(authSec), query_id: 'q', user: JSON.stringify({ id: userId, first_name: 'A' }) });
+    const check = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+    const secret = createHmac('sha256', 'WebAppData').update(TOKEN).digest();
+    p.set('hash', createHmac('sha256', secret).update(check).digest('hex'));
+    return p.toString();
+  };
+  assert.deepEqual(await verifyInitData(sign(5), TOKEN, NOW), { id: 5 });
+  assert.equal(await verifyInitData(sign(5), 'other', NOW), null, 'чужая подпись');
+  assert.equal(await verifyInitData(sign(5).replace('id%22%3A5', 'id%22%3A6'), TOKEN, NOW), null, 'подмена пользователя');
+  assert.equal(await verifyInitData(sign(5, NOW / 1000 - 2 * 86400), TOKEN, NOW), null, 'старые данные');
+
+  const t = shop();
+  await t.connect({ can_reply: true });
+  const crm = (path: string, init: RequestInit = {}) => handleCrm(new Request('https://w.dev' + path, init), new URL('https://w.dev' + path),
+    { store: t.store, now: () => NOW, botToken: TOKEN, actions: t.orders });
+  assert.match(await (await crm('/crm/tg'))!.text(), /telegram-web-app\.js/);
+  assert.equal((await crm('/crm/tg', { method: 'POST', body: sign(CLIENT) }))!.status, 403, 'клиенту нельзя');
+  const ok = await crm('/crm/tg', { method: 'POST', body: sign(t.OWNER) });
+  assert.equal(ok!.status, 200);
+  const cookie = ok!.headers.get('set-cookie')!.match(/crm=(\w+)/)![1];
+  assert.match(await (await crm('/crm', { headers: { cookie: `crm=${cookie}` } }))!.text(), /Сделать сейчас/);
+
+  // Кнопка «CRM» появляется у Алии сама, один раз
+  await t.store.set('crm:origin', 'https://w.dev', 2e12);
+  t.clear();
+  await t.tick(60_000);
+  await t.tick(60_000);
+  assert.equal(t.calls.filter(c => c.method === 'setChatMenuButton').length, 1);
+  assert.ok(t.did('setChatMenuButton', p => p.chat_id === t.OWNER_CHAT && p.menu_button.web_app.url === 'https://w.dev/crm/tg'));
+});

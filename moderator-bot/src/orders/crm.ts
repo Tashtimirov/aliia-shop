@@ -9,6 +9,8 @@ import { DEFAULT_PRICING, fmtRub, fmtThb, type Pricing } from './pricing.ts';
 export interface CrmActions {
   run(id: number, action: string, value?: string): Promise<string | null>;
   notifyAdmins(text: string): Promise<number>;
+  /** Можно ли этому человеку в CRM (вход кнопкой из Telegram) */
+  canEnter?(userId: number): Promise<boolean>;
 }
 export interface CrmDeps {
   store: GuardStore; now: () => number; botToken: string; fetch?: typeof fetch;
@@ -258,6 +260,42 @@ ${sent ? `<div class="card"><form method="post" action="/crm/login"><input name=
 <p class="muted">Можно и так: написать боту /crm и открыть ссылку.</p>`, { bare: true, status: msg ? 401 : 200 });
 }
 
+const TG_PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CRM</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>body{font:16px -apple-system,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:90vh;color:#76736b;margin:0}</style></head>
+<body><p id="m">Открываю CRM…</p><script>
+const tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();}
+const m=document.getElementById('m');
+if(!tg||!tg.initData){m.textContent='Откройте CRM кнопкой в чате с ботом.';}
+else fetch('/crm/tg',{method:'POST',body:tg.initData,credentials:'same-origin'}).then(r=>{if(r.ok)location.replace('/crm');else m.textContent=r.status===403?'Эта кнопка только для Алии.':'Не получилось войти, попробуйте ещё раз.';}).catch(()=>{m.textContent='Нет связи, попробуйте ещё раз.';});
+</script></body></html>`;
+
+const hmac = async (key: Uint8Array<ArrayBuffer>, data: string) => {
+  const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(data)));
+};
+
+/** Проверка подписи Telegram Mini App (initData). Возвращает пользователя, если подпись верна и данные свежие (сутки) */
+export async function verifyInitData(initData: string, botToken: string, now: number): Promise<{ id: number } | null> {
+  const p = new URLSearchParams(initData);
+  const hash = p.get('hash');
+  if (!hash) return null;
+  p.delete('hash');
+  const check = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+  const secret = await hmac(new TextEncoder().encode('WebAppData'), botToken);
+  const got = [...await hmac(secret, check)].map(b => b.toString(16).padStart(2, '0')).join('');
+  if (got.length !== hash.length) return null;
+  let diff = 0;
+  for (let i = 0; i < got.length; i++) diff |= got.charCodeAt(i) ^ hash.charCodeAt(i);
+  if (diff) return null;
+  const authDate = Number(p.get('auth_date')) * 1000;
+  if (!authDate || now - authDate > DAY) return null;
+  try {
+    const user = JSON.parse(p.get('user') ?? '') as { id?: number };
+    return typeof user.id === 'number' ? { id: user.id } : null;
+  } catch { return null; }
+}
+
 async function startSession(d: CrmDeps, value: unknown) {
   const sid = randomId();
   await d.store.set(`crm:s:${sid}`, value, d.now() + SESSION_TTL);
@@ -326,6 +364,16 @@ export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Res
     if (!ok) return loginPage('Неверный или устаревший код. Запросите новый.', true);
     await d.store.del(`crm:code:${code}`);
     return startSession(d, ok);
+  }
+  // Вход одной кнопкой из Telegram (кнопка «CRM» в чате с ботом): Telegram подписывает данные пользователя токеном бота
+  if (path === '/crm/tg' && req.method === 'GET') return new Response(TG_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  if (path === '/crm/tg' && req.method === 'POST') {
+    if (await d.store.hit('crm:tries', now, 10 * 60_000) > 10) return new Response('Слишком много попыток', { status: 429 });
+    const user = await verifyInitData(await req.text(), d.botToken, now);
+    if (!user || !d.actions?.canEnter || !await d.actions.canEnter(user.id)) return new Response('Нет доступа', { status: 403 });
+    const sid = randomId();
+    await d.store.set(`crm:s:${sid}`, { via: 'tg', userId: user.id }, now + SESSION_TTL);
+    return new Response('ok', { headers: { 'set-cookie': `crm=${sid}; Path=/crm; Max-Age=${SESSION_TTL / 1000}; HttpOnly; Secure; SameSite=None` } });
   }
   if (path === '/crm/login') {
     const t = url.searchParams.get('t') ?? '';

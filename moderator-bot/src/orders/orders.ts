@@ -337,15 +337,31 @@ export function registerOrders(d: OrdersDeps) {
     return ctx.reply(list.map(o => `№${o.id} · ${STATUS_TITLES[o.status]} · ${esc(o.name)}${o.rub ? ` · ${fmtRub(o.rub)}` : ''}`).join('\n'), { parse_mode: 'HTML' });
   });
 
+  /** Кнопка «CRM» слева от поля ввода в чате Алии с ботом: открывает CRM внутри Telegram одним нажатием */
+  async function crmMenu(chatId: number, origin: string) {
+    await bot.api.setChatMenuButton({ chat_id: chatId, menu_button: { type: 'web_app', text: 'CRM', web_app: { url: `${origin}/crm/tg` } } })
+      .catch(err => log('CRM: не поставил кнопку меню', (err as Error).message));
+    await store.set(`crm:menu:${chatId}`, origin, now() + 365 * DAY);
+  }
+  /** Поставить кнопку Алие без её действий: вызывается из cron, пока кнопки нет */
+  async function ensureCrmMenu() {
+    const origin = await store.get<string>('crm:origin', now());
+    const chat = await d.ownerChat();
+    if (!origin || !chat || await store.get<string>(`crm:menu:${chat}`, now()) === origin) return;
+    await crmMenu(chat, origin);
+    await bot.api.sendMessage(chat, '📊 Слева от поля ввода появилась кнопка «CRM»: там все заказы и клиенты, открывается прямо в Telegram.').catch(() => {});
+  }
+
   // Вход в CRM: одноразовая ссылка на 15 минут, открывает CRM на 30 дней
   priv.command('crm', async ctx => {
     if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
     const origin = await store.get<string>('crm:origin', now());
     if (!origin) return ctx.reply('Не знаю адрес воркера. Откройте один раз https://<ваш воркер>.workers.dev/setup и повторите /crm.');
+    await crmMenu(ctx.chat.id, origin);
     const t = randomId();
     await store.set(`crm:t:${t}`, { userId: ctx.from.id }, now() + LOGIN_TTL);
-    return ctx.reply(`CRM: все заказы и клиенты 👇\n${origin}/crm/login?t=${t}\n\nСсылка одноразовая и действует 15 минут, никому её не пересылайте. После входа CRM открывается без ссылки 30 дней.`,
-      { link_preview_options: { is_disabled: true } });
+    return ctx.reply(`CRM: все заказы и клиенты. Открывайте кнопкой ниже или кнопкой «CRM» слева от поля ввода, она теперь всегда под рукой.\n\nЗапасная ссылка для браузера (одноразовая, 15 минут, никому не пересылайте):\n${origin}/crm/login?t=${t}`,
+      { link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: [[{ text: '📊 Открыть CRM', web_app: { url: `${origin}/crm/tg` } }]] } });
   });
 
   /** API для приложения CRM */
@@ -358,6 +374,9 @@ export function registerOrders(d: OrdersDeps) {
       if (action in STEPS) return doStep(o, action as Step);
       return 'Неизвестное действие';
     },
+    async canEnter(userId: number) {
+      return await d.canManage(userId) || userId === await d.ownerChat() || !!(d.adminChats && (await d.adminChats()).includes(userId));
+    },
     async notifyAdmins(text: string) {
       const chats = d.adminChats ? await d.adminChats() : [await d.ownerChat()].filter((x): x is number => !!x);
       for (const c of chats) await bot.api.sendMessage(c, text).catch(err => log('CRM: код не доставлен', (err as Error).message));
@@ -365,6 +384,6 @@ export function registerOrders(d: OrdersDeps) {
     },
   };
 
-  return { getOrder, sendCard, actions };
+  return { getOrder, sendCard, actions, ensureCrmMenu };
 }
 

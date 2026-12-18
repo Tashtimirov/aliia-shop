@@ -827,6 +827,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
     await proposeLessons().catch(err => log('Обучение: ошибка', (err as Error).message));
     await learnFromHistory().catch(err => log('Обучение: ошибка', (err as Error).message));
+    await orders.ensureCrmMenu().catch(err => log('CRM: кнопка', (err as Error).message));
     try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();
