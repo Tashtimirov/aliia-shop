@@ -444,7 +444,11 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
         await ownReply(igKey(m.recipientId), m.text);
         continue;
       }
-      if (m.senderId === ig.accountId || !m.text.trim()) continue; // вложения и истории без текста оставляем Алие
+      if (m.senderId === ig.accountId) continue;
+      // Ответ (и эмодзи-реакция) на сторис и отметка в сторис: помощник предлагает короткий ответ, только черновиком
+      const storyTag = m.story === 'reply' ? '[Ответ на вашу сторис]' : m.story === 'mention' ? '[Отметил(а) вас в своей сторис]' : '';
+      const text = storyTag ? `${storyTag} ${m.text}`.trim() : m.text;
+      if (!text.trim()) continue; // вложения без текста оставляем Алие
       if (await store.get(`ig:mid:${m.mid}`, now())) continue; // Meta может прислать одно событие дважды
       await store.set(`ig:mid:${m.mid}`, 1, now() + DAY_MS);
       if (owner === null) { log('Instagram: не знаю чат Алии для черновиков (подключите бота в Telegram Business)'); continue; }
@@ -453,12 +457,15 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       try {
         const h = await fetchHistory(ig, m.senderId, 12, deps.fetch);
         if (h.length) context = h.map(t => ({ role: t.fromAliia ? 'aliia' as const : 'client' as const, text: t.text }));
+        const last = context?.at(-1);
+        if (storyTag && last?.role === 'client' && last.text.trim() === m.text.trim()) last.text = text;
       } catch (err) { log('Instagram: не получил историю', (err as Error).message); }
       const p = await fetchProfile(ig, m.senderId, deps.fetch).catch(() => ({} as { name?: string; username?: string }));
       const who = p.username ? `@${esc(p.username)}${p.name ? ` (${esc(p.name)})` : ''}` : 'клиент';
       await assist({
-        target: { kind: 'ig', userId: m.senderId }, text: m.text, firstName: p.name?.split(' ')[0], context,
-        whoHtml: `${who} в Instagram (<a href="https://www.instagram.com/direct/inbox/">директ</a>)`, canAutoSend: true, ownerChatId: owner,
+        target: { kind: 'ig', userId: m.senderId }, text, firstName: p.name?.split(' ')[0], context,
+        whoHtml: `${who} в Instagram (<a href="https://www.instagram.com/direct/inbox/">${m.story === 'reply' ? 'ответ на сторис' : m.story === 'mention' ? 'отметка в сторис' : 'директ'}</a>)`,
+        canAutoSend: !m.story, ownerChatId: owner,
       });
     }
   }
