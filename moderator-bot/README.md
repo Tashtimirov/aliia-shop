@@ -47,6 +47,18 @@
 
 Каждый пуш в main автоматически обновляет бота.
 
+### Переезд на другой аккаунт Cloudflare
+
+Бот не замечает переезда: заказы, клиенты, состояние помощника лежат в базе D1, её переносим копией. Задачи по расписанию (капча, напоминания, разборы постов) выполняет только тот воркер, куда ведёт вебхук Телеграма, поэтому две копии бота, старая и новая, никогда не делают одно и то же дважды.
+
+1. В новом аккаунте подключить репозиторий, как в «Первом запуске» (пункт 3). База D1 создастся сама при первом деплое.
+2. Перенести секреты (Settings → Variables and Secrets, тип Secret): `GUARD_BOT_TOKEN`, `ANTHROPIC_API_KEY`, и если были: `INSTAGRAM_TOKEN`, `INSTAGRAM_ACCOUNT_ID`, `META_APP_SECRET`, `INSTAGRAM_VERIFY_TOKEN`, `PAYMENT_DETAILS`. Cloudflare не показывает значения секретов, их берут из исходных мест (BotFather, console.anthropic.com, Meta).
+3. Проверить новый адрес: `https://<новый адрес>/status` должен показать бота и «Вебхук ведёт в другое место»: это нормально, бот пока работает в старом месте.
+4. Перенести базу: `npx wrangler d1 export aliia-guard --remote --output old.sql` в старом аккаунте, `npx wrangler d1 execute aliia-guard --remote --file old.sql` в новом (база должна быть пустой: сначала удалить таблицы, созданные первым запуском).
+5. Сразу после этого открыть `https://<новый адрес>/setup`: вебхук переключится на новый воркер. Проверить `/status` («ведёт сюда ✅») и написать боту.
+6. Meta → приложение: заменить адрес вебхука `/ig` и ссылку на политику `/privacy`. Алие и Ильдару: заново добавить CRM на экран Домой с нового адреса (`/crm`, ссылку пришлёт команда `/crm`).
+7. Через пару дней без проблем отключить автодеплой и удалить воркер в старом аккаунте.
+
 ### Локально или на своём сервере
 
 ```bash
@@ -130,7 +142,7 @@ npm start                # long polling; вебхук Cloudflare при этом
 1. Ключ Claude API: [console.anthropic.com](https://console.anthropic.com) → API Keys → Create Key. Это платно (оплата картой), ориентир — около 1 цента за ответ на модели по умолчанию `claude-opus-5-5`. Дешевле в ~20 раз: переменная `ASSISTANT_MODEL = "claude-haiku-5-5"`.
 2. Cloudflare → воркер `aliia-guard` → Settings → Variables and Secrets → **Add** → тип **Secret**, имя `ANTHROPIC_API_KEY`, вставить ключ → Deploy.
 3. Алия: Telegram Business → Чат-боты → `@aliiabuyer_bot` → включить разрешение **«Отвечать на сообщения»** (без него работают только черновики, а кнопка «Отправить» не сможет ответить).
-4. Открыть `https://aliia-guard.semchenkon2000.workers.dev/setup` один раз, чтобы появилась команда `/assistant`.
+4. Открыть `https://<адрес воркера>/setup` один раз, чтобы появилась команда `/assistant`.
 
 **Образцы ответов** ([`src/assistant/examples.ts`](src/assistant/examples.ts)): 30 типовых ответов Алии клиентам из её переписок в директе за 3 года, её словами, без имён, реквизитов и цен конкретных вещей. Помощник подражает их тону, а факты берёт из базы.
 
@@ -147,9 +159,9 @@ npm start                # long polling; вебхук Cloudflare при этом
 1. Meta → приложение → «Сценарии использования» → Instagram API → **API setup with Unified login** → шаг 2 «Добавить аккаунт» → войти в @aliia.buyer (код из SMS) → скопировать **маркер доступа** и **ID аккаунта Instagram**.
 2. Meta → «Настройки приложения» → «Основное» → **Секрет приложения** (Показать).
 3. Cloudflare → воркер `aliia-guard` → Variables and Secrets, тип **Secret**: `INSTAGRAM_TOKEN` (маркер), `INSTAGRAM_ACCOUNT_ID` (ID), `META_APP_SECRET` (секрет приложения), `INSTAGRAM_VERIFY_TOKEN` (любая длинная строка, придумайте сами) → Deploy.
-4. Meta → шаг 3 «Настройте Webhooks»: URL обратного вызова `https://aliia-guard.semchenkon2000.workers.dev/ig`, маркер подтверждения — тот же `INSTAGRAM_VERIFY_TOKEN` → «Подтвердить и сохранить» → подписаться на поле **messages**.
-5. Открыть `https://aliia-guard.semchenkon2000.workers.dev/ig/subscribe?key=<INSTAGRAM_VERIFY_TOKEN>` — аккаунт подпишется на сообщения.
-6. Meta → «Настройки приложения» → «Основное»: политика конфиденциальности и удаление данных — `https://aliia-guard.semchenkon2000.workers.dev/privacy`, затем **Опубликовать**. Без публикации Meta не присылает вебхуки.
+4. Meta → шаг 3 «Настройте Webhooks»: URL обратного вызова `https://<адрес воркера>/ig`, маркер подтверждения — тот же `INSTAGRAM_VERIFY_TOKEN` → «Подтвердить и сохранить» → подписаться на поле **messages**.
+5. Открыть `https://<адрес воркера>/ig/subscribe?key=<INSTAGRAM_VERIFY_TOKEN>` — аккаунт подпишется на сообщения.
+6. Meta → «Настройки приложения» → «Основное»: политика конфиденциальности и удаление данных — `https://<адрес воркера>/privacy`, затем **Опубликовать**. Без публикации Meta не присылает вебхуки.
 
 Адрес API Meta меняется переменной `META_GRAPH_API` (по умолчанию `https://graph.facebook.com/v27.0`).
 

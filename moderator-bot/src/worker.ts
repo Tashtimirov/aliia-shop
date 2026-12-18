@@ -34,6 +34,17 @@ async function get(env: Env) {
   return cached;
 }
 
+/** Этот воркер главный, если вебхук Телеграма ведёт на его адрес (адрес запоминается при /setup и при каждом /tg) */
+export async function isActive(g: { store: D1Store; bot: { api: { getWebhookInfo(): Promise<{ url?: string }> } } }) {
+  const origin = await g.store.get<string>('crm:origin', Date.now());
+  if (!origin) return false;
+  try {
+    return (await g.bot.api.getWebhookInfo()).url === `${origin}/tg`;
+  } catch {
+    return true; // Телеграм недоступен: лучше выполнить задачи, чем молча их пропустить
+  }
+}
+
 const text = (body: string, status = 200) => new Response(body, { status, headers: { 'content-type': 'text/plain; charset=utf-8' } });
 
 export default {
@@ -104,6 +115,8 @@ export default {
       try {
         const me = await g.bot.api.getMe();
         await g.bot.api.setWebhook(`${url.origin}/tg`, { secret_token: g.secret, allowed_updates: [...ALLOWED_UPDATES], drop_pending_updates: true });
+        g.origin = url.origin;
+        await g.store.set('crm:origin', url.origin, Date.now() + 3650 * 24 * 3600_000);
         for (const c of COMMANDS) await g.bot.api.setMyCommands(c.commands, { scope: c.scope });
         return text(`Готово! @${me.username} подключён и охраняет группу.\nТеперь добавьте его в группу админом (права: удаление сообщений и блокировка участников).`);
       } catch (err) {
@@ -119,6 +132,12 @@ export default {
 
   async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
     if (!env.GUARD_BOT_TOKEN?.trim()) return;
-    ctx.waitUntil((await get(env)).runJobs());
+    const g = await get(env);
+    ctx.waitUntil((async () => {
+      // Задачи по расписанию выполняет только тот воркер, куда Телеграм шлёт обновления.
+      // Так при переезде на другой аккаунт Cloudflare две копии бота не делают одно и то же дважды.
+      if (!await isActive(g)) return;
+      await g.runJobs();
+    })());
   },
 };
