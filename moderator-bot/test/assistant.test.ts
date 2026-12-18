@@ -278,3 +278,17 @@ test('таблицы размеров: Алия добавляет фото, н�
   const kb2 = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!.payload.reply_markup.inline_keyboard.flat() as any[];
   assert.ok(!kb2.some(b => b.callback_data.startsWith('as:sz:')), 'не к вопросу о размере — без таблиц');
 });
+
+test('«где посылка»: в карточке заказ клиента из CRM, трек уходит по кнопке', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.store.set('ord:seq', 2, 2e12);
+  await t.store.set('ord:1', { id: 1, userId: t.STRANGER, name: 'A', items: [], status: 'shipped', track: '1234567890', createdAt: 1 }, 2e12);
+  await t.store.set('ord:2', { id: 2, userId: 999, name: 'B', items: [], status: 'paid', createdAt: 2 }, 2e12);
+  t.clear();
+  await t.dm(t.STRANGER, 'Здравствуйте, где моя посылка?');
+  const card = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!;
+  assert.match(card.payload.text, /Заказ №1: 📦 отправлен, трек <code>1234567890<\/code>/);
+  await t.cb(t.OWNER, callbackData(t, 'as:trk:'));
+  assert.ok(sentAsAliia(t, /Трек-номер: 1234567890\nОтследить: https:\/\/www\.cdek\.ru\/ru\/tracking\?order_id=1234567890/));
+});

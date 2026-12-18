@@ -6,7 +6,7 @@ import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { claudeLessons, createLearning, type Suggest } from './assistant/learning.ts';
-import { registerOrders } from './orders/orders.ts';
+import { registerOrders, STATUS_TITLES, type Order } from './orders/orders.ts';
 import { DEFAULT_PRICING, findThb, fmtThb, priceRub } from './orders/pricing.ts';
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
@@ -225,7 +225,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   /** Куда отправлять ответ: личка Telegram через Business или директ Instagram */
   type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string };
-  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string; /** расчёт по цене в батах из сообщения клиента */ calc?: number }
+  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string; /** расчёт по цене в батах из сообщения клиента */ calc?: number; /** заказ клиента из CRM */ orderId?: number }
   const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : igKey(t.userId));
 
   async function sendTo(t: Target, text: string) {
@@ -306,11 +306,16 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     // Клиент назвал цену в батах: считаем рубли по той же формуле, что и бот заказов. Клиенту уходит только по кнопке Алии
     const thb = findThb(m.text);
     if (thb && thb >= 50) draft.calc = priceRub(thb, pricing);
-    const calcLine = draft.calc ? `\n💱 ${fmtThb(thb!)} ≈ <b>${rub(draft.calc)}</b> без доставки (курс ${pricing.thbRub}, комиссия ${pricing.commissionPct}%).` : '';
+    // «Где посылка?»: заказ этого клиента из бота (Telegram id совпадает), трек уходит клиенту только по кнопке Алии
+    const parcel = m.target.kind === 'tg' && PARCEL_Q.test(m.text) ? await lastOrderOf(m.target.chatId) : null;
+    if (parcel) draft.orderId = parcel.id;
+    const parcelLine = parcel ? `\n📦 Заказ №${parcel.id}: ${STATUS_TITLES[parcel.status]}${parcel.track ? `, трек <code>${esc(parcel.track)}</code>` : ''}.` : '';
+    const calcLine = parcelLine + (draft.calc ? `\n💱 ${fmtThb(thb!)} ≈ <b>${rub(draft.calc)}</b> без доставки (курс ${pricing.thbRub}, комиссия ${pricing.commissionPct}%).` : '');
     try {
       const kb = new InlineKeyboard();
       if (res.kind === 'reply') kb.text('✅ Отправить', `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row();
       if (draft.calc) kb.text('💱 Отправить расчёт', `as:calc:${id}`).row();
+      if (parcel?.track) kb.text('📦 Отправить трек', `as:trk:${id}`).row();
       const charts = await chartsFor(m.text);
       for (const c of charts) kb.text(`📏 ${c.label}`.slice(0, 40), `as:sz:${c.id}:${id}`);
       if (charts.length) kb.row();
@@ -474,6 +479,28 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     list.push({ id: Math.random().toString(36).slice(2, 8), label, fileId: ctx.msg.photo.at(-1)!.file_id });
     await store.set('sz:list', list, now() + 10 * 365 * DAY_MS);
     return ctx.reply(`Сохранила таблицу «${label}» ✅ Ещё одну? Просто пришлите следующее фото. Список: /sizes`);
+  });
+
+  // ---------- «Где посылка?»: трек из заказа в CRM ----------
+  const PARCEL_Q = /трек|посылк|где (мой |наш )?заказ|когда (придет|придёт|приедет|отправ)|отправили|отслед/i;
+  async function lastOrderOf(userId: number): Promise<Order | null> {
+    const seq = (await store.get<number>('ord:seq', now())) ?? 0;
+    const keys = Array.from({ length: Math.min(seq, 3000) }, (_, i) => `ord:${seq - i}`);
+    const map = await store.getMany<Order>(keys, now());
+    return [...map.values()].filter(o => o.userId === userId && o.status !== 'cancelled').sort((a, b) => b.id - a.id)[0] ?? null;
+  }
+  const trackText = (o: Order) => `Ваш заказ отправлен 📦\nТрек-номер: ${o.track}${/^\d{8,14}$/.test(o.track ?? '') ? `\nОтследить: https://www.cdek.ru/ru/tracking?order_id=${o.track}` : ''}`;
+  bot.callbackQuery(/^as:trk:(\w+)$/, async ctx => {
+    const d = await store.get<Draft>(`as:d:${ctx.match[1]}`, now());
+    const o = d?.orderId ? await store.get<Order>(`ord:${d.orderId}`, now()) : null;
+    if (!d || !o?.track) return ctx.answerCallbackQuery({ text: 'Карточка устарела, ответьте в самом мессенджере' });
+    try {
+      await sendTo(d.target, trackText(o));
+      await ctx.answerCallbackQuery({ text: 'Трек отправлен' });
+    } catch (err) {
+      log('Помощник: не отправил трек', (err as Error).message);
+      await ctx.answerCallbackQuery({ text: 'Не получилось отправить. Ответьте в самом мессенджере.', show_alert: true });
+    }
   });
 
   /** Цена как пишет Алия: 5.810₽ */
