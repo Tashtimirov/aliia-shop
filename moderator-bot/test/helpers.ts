@@ -11,7 +11,7 @@ export const GROUP = -100500, ALIIA = 100, CLIENT = 200, SPAMMER = 300, BOT_ID =
 const config: Config = {
   token: 'test', groupIds: [GROUP], trustedIds: [], allowedLinks: DEFAULT_ALLOWED_LINKS,
   allowedUsernames: DEFAULT_ALLOWED_USERNAMES, captchaTimeoutSec: 120, floodMax: 5, floodWindowSec: 10,
-  repeatMax: 3, repeatWindowMin: 10, muteMin: 60, strikesToBan: 3, assistantMode: 'off', assistantPauseHours: 12, contentReviewTo: 'trusted',
+  repeatMax: 3, repeatWindowMin: 10, muteMin: 60, strikesToBan: 3, assistantMode: 'off', assistantPauseHours: 12, assistantSince: 0, contentReviewTo: 'trusted',
 };
 
 export const user = (id: number, extra: any = {}) => ({ id, is_bot: false, first_name: `U${id}`, ...extra });

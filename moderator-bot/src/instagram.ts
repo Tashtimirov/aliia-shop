@@ -107,6 +107,41 @@ export async function fetchHistory(cfg: InstagramConfig, userId: string, limit =
     .reverse();
 }
 
+/**
+ * Пары «вопрос клиента → ответ Алии» из переписок директа, обновлённых после since.
+ * Только чтение через официальный API, постранично и с ограничением, чтобы не нагружать Meta.
+ */
+export async function fetchRecentPairs(cfg: InstagramConfig, since: number, opts: { maxPages?: number; f?: Fetch } = {}): Promise<{ q: string; a: string; at: number }[]> {
+  const f = opts.f ?? fetch;
+  const fields = encodeURIComponent('updated_time,messages.limit(40){message,from,created_time}');
+  let url: string | undefined = `${cfg.apiBase}/${cfg.accountId}/conversations?platform=instagram&limit=25&fields=${fields}`;
+  const pairs: { q: string; a: string; at: number }[] = [];
+  for (let page = 0; url && page < (opts.maxPages ?? 8); page++) {
+    const res: Response = await f(url, { headers: { authorization: `Bearer ${cfg.token}` } });
+    const data = await res.json().catch(() => ({})) as {
+      data?: { updated_time?: string; messages?: { data?: { message?: string; from?: { id?: string }; created_time?: string }[] } }[];
+      paging?: { next?: string }; error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(`Instagram переписки: ${data.error?.message ?? res.status}`);
+    let old = false;
+    for (const c of data.data ?? []) {
+      if (c.updated_time && Date.parse(c.updated_time) < since) { old = true; continue; }
+      const msgs = (c.messages?.data ?? []).slice().reverse(); // старые первыми
+      let q: string[] = [];
+      for (const m of msgs) {
+        const text = (m.message ?? '').trim();
+        const at = Date.parse(m.created_time ?? '') || 0;
+        if (!text) continue;
+        if (m.from?.id !== cfg.accountId) { q.push(text); continue; }
+        if (q.length && at >= since && /[\p{L}\p{N}]/u.test(text)) pairs.push({ q: q.join('\n').slice(-300), a: text.slice(0, 400), at });
+        q = [];
+      }
+    }
+    url = old ? undefined : data.paging?.next;
+  }
+  return pairs.sort((x, y) => x.at - y.at);
+}
+
 /** Имя и @username клиента для карточки черновика */
 export async function fetchProfile(cfg: InstagramConfig, userId: string, f: Fetch = fetch): Promise<{ name?: string; username?: string }> {
   const res = await f(`${cfg.apiBase}/${encodeURIComponent(userId)}?fields=name,username`, { headers: { authorization: `Bearer ${cfg.token}` } });

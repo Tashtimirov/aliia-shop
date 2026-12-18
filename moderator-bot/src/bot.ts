@@ -10,7 +10,7 @@ import { registerOrders } from './orders/orders.ts';
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
 import { claudePlan, type Plan } from './content/plan.ts';
-import { fetchHistory, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
+import { fetchHistory, fetchRecentPairs, fetchProfile, sendText as sendInstagram, type IgMessage } from './instagram.ts';
 
 export interface Deps {
   config: Config;
@@ -474,13 +474,51 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
     await learning.clearEdits();
     if (!items.length) return 'Из правок нечего добавить в базу';
+    await sendProposal(owner, items, `📚 Вы поправили помощника ${edits.length} раз(а).`);
+    return `Предложений: ${items.length}`;
+  }
+
+  /** Показать Алие предложения для базы с кнопками */
+  async function sendProposal(owner: number, items: string[], intro: string) {
     const pid = Math.random().toString(36).slice(2, 10);
     const p: Proposal = { items, added: [] };
     await store.set(`as:prop:${pid}`, p, now() + WEEK_MS);
     await bot.api.sendMessage(owner,
-      `📚 Вы поправили помощника ${edits.length} раз(а). Вот что предлагаю запомнить в базе ответов:\n\n${items.map((t, i) => `${i + 1}. ${esc(t)}`).join('\n')}\n\nНажмите номер, чтобы добавить пункт, или «Добавить все». Без вашего «да» ничего не добавится.`,
+      `${intro} Вот что предлагаю запомнить в базе ответов:\n\n${items.map((t, i) => `${i + 1}. ${esc(t)}`).join('\n')}\n\nНажмите номер, чтобы добавить пункт, или «Добавить все». Без вашего «да» ничего не добавится.`,
       { parse_mode: 'HTML', reply_markup: proposalKb(pid, p) }).catch(err => log('Обучение: не отправил', (err as Error).message));
-    return `Предложений: ${items.length}`;
+  }
+
+  /**
+   * Один раз после запуска: изучить переписки директа Instagram с момента включения помощника
+   * (ASSISTANT_SINCE, по умолчанию 11.12.2026). Её ответы сразу становятся образцами, а общие
+   * выводы приходят Алие на одобрение. Черновики того времени не сохранялись, поэтому учимся на её ответах.
+   */
+  async function learnFromHistory(force = false): Promise<string> {
+    if (!assistant || !suggest || !ig) return 'Instagram или помощник не настроены';
+    if (!force) {
+      if (await store.get('as:histlearned', now())) return 'уже';
+      const bkkHour = new Date(now() + 7 * 3600_000).getUTCHours();
+      if (bkkHour < 11 || bkkHour >= 20) return 'ещё рано';
+    }
+    const owner = await ownerChat();
+    if (owner === null) return 'Не знаю ваш чат с ботом';
+    await store.set('as:histlearned', 1, now() + 10 * 365 * DAY_MS);
+    let pairs: { q: string; a: string; at: number }[];
+    try {
+      pairs = await fetchRecentPairs(ig, config.assistantSince, { f: deps.fetch });
+    } catch (err) {
+      log('Обучение: не получил переписки', (err as Error).message);
+      await store.set('as:histlearned', 1, now() + 6 * 3600_000); // попробуем ещё раз через 6 ч, не чаще
+      return 'Instagram не отдал переписки, попробуйте позже';
+    }
+    if (!pairs.length) return 'В директе с момента запуска нет ваших ответов';
+    await learning.addExamples(pairs.slice(-20).map(({ q, a }) => ({ q, a })));
+    let items: string[] = [];
+    try {
+      items = await suggest(pairs.slice(-60).map(p => ({ q: p.q, draft: '', final: p.a, at: p.at })), await learning.lessons());
+    } catch (err) { log('Обучение: ошибка Claude', (err as Error).message); }
+    if (items.length) await sendProposal(owner, items, `📚 Я изучил ваши ответы в директе Instagram с момента запуска помощника (${pairs.length}). Теперь на похожие вопросы он отвечает так, как отвечали вы.`);
+    return `Изучено ответов: ${pairs.length}, предложений: ${items.length}`;
   }
 
   bot.callbackQuery(/^as:les:add:(\w+):(\d+|all)$/, async ctx => {
@@ -506,6 +544,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const kb = new InlineKeyboard();
     list.forEach((_, i) => { kb.text(`🗑 ${i + 1}`, `as:les:del:${i}`); if (i % 5 === 4) kb.row(); });
     if (edits) kb.row().text('📚 Предложить сейчас', 'as:les:now');
+    if (ig) kb.row().text('📥 Изучить директ с запуска', 'as:les:hist');
     const text = (list.length
       ? `📚 Что помощник выучил по вашим правкам:\n\n${list.map((t, i) => `${i + 1}. ${t}`).join('\n')}\n\n🗑 с номером убирает пункт.`
       : '📚 Помощник пока ничего не выучил по вашим правкам.')
@@ -525,6 +564,11 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     const c = await lessonsCard();
     await ctx.editMessageText(c.text, { reply_markup: c.kb }).catch(() => {});
     return ctx.answerCallbackQuery({ text: 'Убрано' });
+  });
+  bot.callbackQuery('as:les:hist', async ctx => {
+    if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery({ text: 'Изучаю переписки…' });
+    await ctx.reply(await learnFromHistory(true));
   });
   bot.callbackQuery('as:les:now', async ctx => {
     if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
@@ -782,6 +826,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       }
     }
     await proposeLessons().catch(err => log('Обучение: ошибка', (err as Error).message));
+    await learnFromHistory().catch(err => log('Обучение: ошибка', (err as Error).message));
     try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();

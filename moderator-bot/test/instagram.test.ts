@@ -177,3 +177,35 @@ test('Instagram: без настроек ничего не делает', async 
   await t.handleInstagram([{ senderId: CLIENT, recipientId: '1', mid: 'm', text: 'привет', isEcho: false, hasAttachment: false }]);
   assert.equal(t.calls.length, 0);
 });
+
+test('обучение: один раз изучает ответы Алии в директе с момента запуска', async () => {
+  const gets: string[] = [];
+  const conv = (updated: string, msgs: [string, string, string][]) => ({ updated_time: updated,
+    messages: { data: msgs.map(([from, message, created_time]) => ({ from: { id: from }, message, created_time })).reverse() } });
+  const fakeFetch = (async (url: string) => {
+    gets.push(url);
+    return new Response(JSON.stringify({ data: [
+      conv('2023-11-20T10:00:00Z', [
+        [CLIENT, 'Красотка!', '2023-11-20T09:00:00Z'],
+        [IG.accountId, 'Спасибо ☺️', '2023-11-20T09:05:00Z'],
+        [CLIENT, 'Сколько доставка в Казань?', '2023-11-20T09:10:00Z'],
+        [IG.accountId, 'Около 2 недель до СДЭК 🌷', '2023-11-20T09:20:00Z'],
+      ]),
+      conv('2023-01-01T00:00:00Z', [[CLIENT, 'старое', '2023-01-01T00:00:00Z'], [IG.accountId, 'старый ответ', '2023-01-01T00:01:00Z']]),
+    ], paging: { next: 'https://graph.test/next' } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const got: any[] = [];
+  const suggest = async (edits: any[]) => { got.push(edits); return ['На комплименты отвечаю «Спасибо ☺️».']; };
+  const examples: any[] = [];
+  const t = biz({ think: async (_h, _n, l) => { examples.push(structuredClone(l?.examples)); return { action: 'reply', reply: 'x', reason: '' }; },
+    suggest, fetch: fakeFetch, config: { assistantMode: 'draft', instagram: IG, assistantSince: Date.parse('2023-11-15T00:00:00Z') } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.tick(7 * 3600_000); // днём по Бангкоку
+  await t.tick(60_000);
+  assert.equal(gets.filter(u => u.includes('/conversations') || u.includes('/next')).length, 1, 'один раз и без следующих страниц: дальше старые переписки');
+  assert.deepEqual(got[0].map((e: any) => [e.q, e.final, e.draft]), [['Красотка!', 'Спасибо ☺️', ''], ['Сколько доставка в Казань?', 'Около 2 недель до СДЭК 🌷', '']]);
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /изучил ваши ответы в директе/.test(p.text)));
+  await t.dm(t.STRANGER, 'Привет');
+  assert.equal(examples.at(-1).length, 2);
+});

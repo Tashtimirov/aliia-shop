@@ -42,6 +42,11 @@ export function createLearning(store: GuardStore, now: () => number) {
       ex.push({ q: e.q.slice(0, 300), a: e.final.slice(0, 400) });
       await store.set('as:examples', ex.slice(-EXAMPLES_MAX), now() + 90 * DAY);
     },
+    /** Добавить готовые пары «вопрос → ответ Алии» (например, из переписок с момента запуска) как образцы */
+    async addExamples(pairs: Example[]) {
+      const ex = (await store.get<Example[]>('as:examples', now())) ?? [];
+      await store.set('as:examples', [...pairs, ...ex].slice(-EXAMPLES_MAX), now() + 90 * DAY);
+    },
     async examples() { return (await store.get<Example[]>('as:examples', now())) ?? []; },
     async edits() { return (await store.get<Edit[]>('as:edits', now())) ?? []; },
     async clearEdits() { await store.del('as:edits'); },
@@ -83,7 +88,7 @@ export function claudeLessons(opts: { apiKey: string; model?: string; client?: A
   const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey });
   return async (edits, lessons) => {
     if (!edits.length) return [];
-    const pairs = edits.map((e, i) => `${i + 1}. Клиент: «${e.q}»\nЧерновик помощника: «${e.draft}»\nОтветила Алия: «${e.final}»`).join('\n\n');
+    const pairs = edits.map((e, i) => `${i + 1}. Клиент: «${e.q}»\n${e.draft ? `Черновик помощника: «${e.draft}»\n` : ''}Ответила Алия: «${e.final}»`).join('\n\n');
     const response = await client.beta.messages.create({
       model: opts.model || DEFAULT_MODEL,
       max_tokens: 8000,
@@ -91,7 +96,7 @@ export function claudeLessons(opts: { apiKey: string; model?: string; client?: A
       fallbacks: 'default',
       system: SYSTEM,
       output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
-      messages: [{ role: 'user', content: `Текущая база ответов:\n${KNOWLEDGE}\n\nУже принятые дополнения:\n${lessons.map(l => '- ' + l).join('\n') || '(нет)'}\n\nПравки Алии за неделю:\n\n${pairs}` }],
+      messages: [{ role: 'user', content: `Текущая база ответов:\n${KNOWLEDGE}\n\nУже принятые дополнения:\n${lessons.map(l => '- ' + l).join('\n') || '(нет)'}\n\nПравки Алии и её ответы клиентам (где нет черновика, это просто её ответ):\n\n${pairs}` }],
     });
     if (response.stop_reason === 'refusal') return [];
     const text = response.content.find(b => b.type === 'text');

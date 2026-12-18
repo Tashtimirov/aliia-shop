@@ -86,7 +86,7 @@ export function claudeBrain(opts: { apiKey: string; model?: string; client?: Ant
       system: [
         { type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } },
         // Одобренные Алией дополнения: они новее базы и важнее её, если что-то расходится
-        ...(examples?.length ? [{ type: 'text' as const, text: `Как Алия недавно переписала черновики помощника (вопрос клиента → её ответ). Это образец: на похожие вопросы отвечай так же по смыслу и тону, а не так, как было в черновике. Имена и детали конкретных клиентов не переноси:\n${examples.map(e => `- «${e.q}» → «${e.a}»`).join('\n')}` }] : []),
+        ...(examples?.length ? [{ type: 'text' as const, text: `Как Алия недавно отвечала клиентам сама и как переписала черновики помощника (вопрос клиента → её ответ). Это образец: на похожие вопросы отвечай так же по смыслу и тону. Имена и детали конкретных клиентов не переноси:\n${examples.map(e => `- «${e.q}» → «${e.a}»`).join('\n')}` }] : []),
         ...(notes?.length ? [{ type: 'text' as const, text: `Дополнения к базе ответов (новее базы; если расходятся с ней, верны дополнения):\n${notes.map(n => '- ' + n).join('\n')}` }] : []),
       ],
       output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
