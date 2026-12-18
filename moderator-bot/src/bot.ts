@@ -998,7 +998,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
   const orders = registerOrders({
-    bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails,
+    bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails, fetch: deps.fetch,
     adminChats: async () => [...new Set([await ownerChat(), ...config.trustedIds].filter((x): x is number => !!x))],
   });
 

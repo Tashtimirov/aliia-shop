@@ -269,3 +269,27 @@ test('CRM: перенос заказов из переписок Instagram с п
   // Шаги заказа из Instagram тоже не пишут клиенту в Telegram
   assert.equal(await t.orders.run(3, 'bought'), 'Заказ уже отменён.');
 });
+
+test('перенос заказов файлом в боте: Алия присылает orders.json, повторно не задваивает', async () => {
+  const file = { orders: [
+    { userId: -1, igChat: 'chat1', name: 'Клиент', status: 'shipped', createdAt: 1_760_000_000_000, items: [{ note: 'брюки' }], rub: 5800, track: '1234567890', check: ['сумма из переписки'] },
+    { userId: -1, igChat: 'chat2', name: 'Клиент 2', status: 'paid', createdAt: 1_760_000_100_000, items: [] },
+  ] };
+  const fakeFetch = (async (url: string) => {
+    assert.match(url, /^https:\/\/api\.telegram\.org\/file\/bot.+\/docs\/F1$/);
+    return new Response(JSON.stringify(file), { status: 200 });
+  }) as unknown as typeof fetch;
+  const t = biz({ fetch: fakeFetch });
+  await t.connect({ can_reply: true });
+  const send = (n: number, from = t.OWNER) => t.bot.handleUpdate({ update_id: 90_000 + n, message: { message_id: 90_000 + n, date: 0,
+    chat: { id: from, type: 'private', first_name: 'A' }, from: { id: from, is_bot: false, first_name: 'A' },
+    document: { file_id: 'F1', file_unique_id: 'u1', file_name: 'orders-instagram.json', file_size: 999 } } } as any);
+  await send(1);
+  assert.match(t.lastText(), /Перенесено в CRM: 2 заказов, уже были: 0\. С пометкой ⚠️ «Проверить»: 2/);
+  assert.equal((await t.store.get<any>('ord:1', 0)).track, '1234567890');
+  await send(2);
+  assert.match(t.lastText(), /Перенесено в CRM: 0 заказов, уже были: 2/);
+  t.clear();
+  await send(3, 555);
+  assert.ok(!t.calls.some(c => c.method === 'sendMessage' && /Перенесено/.test(c.payload.text)), 'чужому нельзя');
+});

@@ -3,7 +3,7 @@
 // заказ: сумма → оплата → выкуплено → отправлено с треком, а клиент получает сообщение на каждом шаге.
 import { type Bot, type Context, InlineKeyboard } from 'grammy';
 import type { GuardStore } from '../store.ts';
-import { LOGIN_TTL, randomId } from './crm.ts';
+import { importOrders, LOGIN_TTL, randomId, type CrmDeps } from './crm.ts';
 import { DEFAULT_PRICING, findThb, fmtRub, fmtThb, parseAmount, priceRub, type Pricing } from './pricing.ts';
 
 export interface Item { url?: string; photo?: string; note?: string; thb?: number }
@@ -37,6 +37,7 @@ export interface OrdersDeps {
   pricing?: Pricing;
   /** Реквизиты для оплаты, если заданы: бот покажет их вместе с суммой */
   paymentDetails?: string;
+  fetch?: typeof fetch;
 }
 
 const DAY = 24 * 3600_000;
@@ -117,6 +118,22 @@ export function registerOrders(d: OrdersDeps) {
       return ctx.reply(HELLO + '\n\nВам, как администратору, сюда приходят карточки заказов. Список открытых: /orders');
     }
     return ctx.reply(HELLO);
+  });
+
+  // Перенос заказов из переписок: Алия или Ильдар присылают боту файл orders….json (тот же, что на странице CRM «Перенос заказов»)
+  priv.on('message:document', async (ctx, next) => {
+    const doc = ctx.message.document;
+    if (!/\.json$/i.test(doc.file_name ?? '') || !await actions.canEnter(ctx.from.id)) return next();
+    if ((doc.file_size ?? 0) > 5_000_000) return ctx.reply('Файл слишком большой (больше 5 МБ).');
+    let data: { orders?: unknown[] } | null = null;
+    try {
+      const f = await ctx.api.getFile(doc.file_id);
+      const res = await (d.fetch ?? fetch)(`https://api.telegram.org/file/bot${bot.token}/${f.file_path}`);
+      data = await res.json() as { orders?: unknown[] };
+    } catch (err) { log('CRM: файл заказов не прочитан', (err as Error).message); }
+    if (!Array.isArray(data?.orders) || !data.orders.length) return ctx.reply('Не похоже на файл заказов: в нём нет списка orders.');
+    const r = await importOrders({ store, now } as CrmDeps, data.orders as Parameters<typeof importOrders>[1]);
+    return ctx.reply(`📥 Перенесено в CRM: ${r.added} заказов, уже были: ${r.skipped}. С пометкой ⚠️ «Проверить»: ${r.check}. Сумма, статус или товары у них найдены автоматически по переписке, проверьте их в CRM → Заказы → «⚠️ Проверить».`);
   });
 
   priv.on('message:photo', async ctx => {
