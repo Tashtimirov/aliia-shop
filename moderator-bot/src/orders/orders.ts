@@ -16,6 +16,10 @@ export interface Order {
   note?: string;
   /** История статусов для CRM */
   history?: { at: number; status: Status }[];
+  /** Заказ перенесён из переписок Instagram (userId тогда условный, не Telegram) */
+  source?: 'ig';
+  /** Что в перенесённом заказе нужно проверить Алие; пусто — проверено */
+  check?: string[];
 }
 interface Awaiting { kind: 'price' | 'track'; id: number }
 
@@ -229,7 +233,7 @@ export function registerOrders(d: OrdersDeps) {
     if (note && o.cardChat) await bot.api.sendMessage(o.cardChat, note, { reply_parameters: o.cardId ? { message_id: o.cardId, allow_sending_without_reply: true } : undefined }).catch(() => {});
   }
 
-  const toClient = (o: Order, text: string, kb?: InlineKeyboard) =>
+  const toClient = async (o: Order, text: string, kb?: InlineKeyboard) => o.source === 'ig' || o.userId < 0 ? undefined : // заказ из переписок Instagram: клиенту в Telegram не пишем
     bot.api.sendMessage(o.userId, text, { parse_mode: 'HTML', reply_markup: kb, link_preview_options: { is_disabled: true } })
       .catch(err => log('Заказы: клиенту не доставлено', o.id, (err as Error).message));
 

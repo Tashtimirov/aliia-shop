@@ -128,7 +128,7 @@ export function income(o: Order, d: Pick<CrmDeps, 'pricing' | 'realRate'>): numb
   return Math.max(0, o.rub / rate - goods);
 }
 
-const who = (o: Order) => `${esc(o.name)}${o.username ? ` · @${esc(o.username)}` : ''}`;
+const who = (o: Order) => `${o.check?.length ? '⚠️ ' : ''}${esc(o.name)}${o.username ? ` · @${esc(o.username)}` : ''}${o.source === 'ig' ? ' · Instagram' : ''}`;
 const itemsShort = (o: Order) => esc(o.items.map(i => (i.url ? site(i.url) : 'скриншот') + (i.note ? `: ${i.note}` : '')).join('; ').slice(0, 110));
 
 function orderItem(o: Order, now: number) {
@@ -193,10 +193,11 @@ function ordersPage(list: Order[], status: string, q: string, client: string, no
   for (const o of list) counts.set(o.status, (counts.get(o.status) ?? 0) + 1);
   const qs = (s: string) => `/crm/orders?status=${s}${q ? `&q=${encodeURIComponent(q)}` : ''}${client ? `&client=${client}` : ''}`;
   const tab = (key: string, title: string, n: number) => `<a href="${qs(key)}" class="${status === key ? 'on' : ''}">${title} ${n}</a>`;
-  const tabs = [tab('open', 'В работе', list.filter(o => OPEN.includes(o.status)).length), tab('all', 'Все', list.length),
+  const toCheck = list.filter(o => o.check?.length).length;
+  const tabs = [tab('open', 'В работе', list.filter(o => OPEN.includes(o.status)).length), ...(toCheck ? [tab('check', '⚠️ Проверить', toCheck)] : []), tab('all', 'Все', list.length),
     ...(Object.keys(STATUS_TITLES) as Status[]).filter(s => counts.get(s)).map(s => tab(s, STATUS_TITLES[s], counts.get(s)!))].join('');
   const needle = q.toLowerCase();
-  const shown = list.filter(o => (status === 'all' || (status === 'open' ? OPEN.includes(o.status) : o.status === status))
+  const shown = list.filter(o => (status === 'all' || (status === 'check' ? !!o.check?.length : status === 'open' ? OPEN.includes(o.status) : o.status === status))
     && (!client || String(o.userId) === client)
     && (!needle || JSON.stringify([o.id, o.name, o.username, o.items, o.track, o.note]).toLowerCase().includes(needle)));
   const sum = shown.reduce((s, o) => s + (o.rub ?? 0), 0);
@@ -220,10 +221,14 @@ ${it.note ? `<div>${esc(it.note)}</div>` : ''}${it.thb ? `<div class="muted">${f
   if (o.status === 'bought') actions = input('ship', 'Отправлено', 'Трек-номер');
   const inc = income(o, d);
   const history = (o.history ?? [{ at: o.createdAt, status: 'new' as Status }]).map(h => `<div>${STATUS_TITLES[h.status]} <span class="muted">${date(h.at)}</span></div>`).join('');
-  return page(`Заказ №${o.id}`, `${err ? `<div class="err">${esc(err)}</div>` : ''}
+  const check = o.check?.length ? `<div class="card" style="background:#fff7e6"><b>⚠️ Перенесено из переписки в Instagram, нужна проверка</b>
+<ul style="margin:6px 0 4px;padding-left:18px">${o.check.map(c => `<li>${esc(c)}</li>`).join('')}</ul>
+<p class="muted" style="margin:0 0 6px">Сумма, статус и товары найдены автоматически. Поправьте, что не так (сумму — в заметке), и отметьте проверенным.</p>
+<div class="actions">${act('verify', '✅ Всё верно')}${act('notorder', '🗑 Это не заказ', 'red')}</div></div>` : '';
+  return page(`Заказ №${o.id}`, `${err ? `<div class="err">${esc(err)}</div>` : ''}${check}
 <div class="card"><div class="row"><b>${STATUS_TITLES[o.status]}</b><span class="muted">${ago(now - lastChange(o))} назад</span></div>
 ${TODO[o.status] ? `<div style="margin-top:4px">Дальше: <b>${TODO[o.status]}</b></div>` : ''}${actions ? `<div class="actions">${actions}</div>` : ''}</div>
-<div class="card"><b>${esc(o.name)}</b>${o.username ? ` · <a href="https://t.me/${esc(o.username)}">@${esc(o.username)} в Telegram</a>` : ` · <a href="tg://user?id=${o.userId}">написать в Telegram</a>`}<br>
+<div class="card"><b>${esc(o.name)}</b>${o.source === 'ig' ? ' · <a href="https://www.instagram.com/direct/inbox/">из директа Instagram</a>' : o.username ? ` · <a href="https://t.me/${esc(o.username)}">@${esc(o.username)} в Telegram</a>` : ` · <a href="tg://user?id=${o.userId}">написать в Telegram</a>`}<br>
 <a href="/crm/orders?status=all&client=${o.userId}">все заказы клиента</a></div>
 <div class="card"><div class="row"><span>Сумма клиенту</span><b>${o.rub ? fmtRub(o.rub) : 'не указана'}</b></div>
 ${o.thb ? `<div class="row muted"><span>Цена на сайте</span><span>${fmtThb(o.thb)}</span></div>` : ''}${inc ? `<div class="row muted"><span>Доход ≈</span><span>${thb(inc)}</span></div>` : ''}
@@ -334,6 +339,33 @@ export async function avatar(d: CrmDeps): Promise<Avatar | null> {
   return got;
 }
 
+export interface ImportOrder extends Omit<Order, 'id' | 'rub' | 'track'> { igChat?: string; rub?: number | null; track?: string | null }
+
+/** Перенос заказов из переписок: каждый получает свой номер, повторный перенос того же заказа пропускается */
+export async function importOrders(d: CrmDeps, list: ImportOrder[]) {
+  const now = d.now();
+  let seq = (await d.store.get<number>('ord:seq', now)) ?? 0, added = 0, skipped = 0, check = 0;
+  const STATUSES = Object.keys(STATUS_TITLES);
+  for (const x of list.slice(0, 2000)) {
+    if (!x || typeof x.createdAt !== 'number' || !STATUSES.includes(x.status)) { skipped++; continue; }
+    const key = `ord:imp:${String(x.igChat ?? x.userId).slice(0, 120)}:${x.createdAt}`;
+    if (await d.store.get(key, now)) { skipped++; continue; }
+    const o: Order = {
+      id: ++seq, userId: Number(x.userId) || -1, name: String(x.name ?? 'Клиент из Instagram').slice(0, 80), status: x.status,
+      items: (Array.isArray(x.items) ? x.items : []).slice(0, 10).map(i => ({ url: typeof i.url === 'string' && /^https?:\/\//.test(i.url) ? i.url.slice(0, 500) : undefined, note: typeof i.note === 'string' ? i.note.slice(0, 300) : undefined })),
+      rub: typeof x.rub === 'number' && x.rub > 0 ? x.rub : undefined, track: typeof x.track === 'string' ? x.track.slice(0, 40) : undefined,
+      createdAt: x.createdAt, source: 'ig', check: Array.isArray(x.check) ? x.check.map(String).slice(0, 6) : ['перенесено из переписки'],
+      history: [{ at: x.createdAt, status: x.status }],
+    };
+    if (!o.items.length) o.items = [{ note: 'товар из переписки' }];
+    await d.store.set(`ord:${o.id}`, o, now + 400 * DAY);
+    await d.store.set(key, o.id, now + 400 * DAY);
+    added++; if (o.check?.length) check++;
+  }
+  await d.store.set('ord:seq', seq, now + 3650 * DAY);
+  return { added, skipped, check };
+}
+
 /** Обрабатывает /crm…; для остальных адресов возвращает null */
 export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Response | null> {
   const path = url.pathname.replace(/\/$/, '') || '/';
@@ -401,9 +433,21 @@ export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Res
   }
   if (path === '/crm') return homePage(await allOrders(d), d);
   if (path === '/crm/orders') {
-    return ordersPage(await allOrders(d), url.searchParams.get('status') || 'open', (url.searchParams.get('q') ?? '').trim(), (url.searchParams.get('client') ?? '').replace(/\D/g, ''), now);
+    return ordersPage(await allOrders(d), url.searchParams.get('status') || 'open', (url.searchParams.get('q') ?? '').trim(), (url.searchParams.get('client') ?? '').replace(/[^\d-]/g, ''), now);
   }
   if (path === '/crm/clients') return clientsPage(await allOrders(d), d);
+  if (path === '/crm/import') {
+    if (req.method !== 'POST') return page('Перенос заказов', `<div class="card"><p>Файл с заказами из переписок Instagram (orders.json). Повторная загрузка того же файла заказы не задвоит.</p>
+<form method="post" enctype="multipart/form-data"><input type="file" name="file" accept=".json,application/json" required><div style="height:8px"></div><button>Перенести</button></form></div>`, { tab: 'orders', back: '/crm' });
+    const form = await req.formData().catch(() => null);
+    const file = form?.get('file');
+    let data: { orders?: ImportOrder[] } | null = null;
+    try { data = JSON.parse(typeof file === 'string' ? file : await (file as Blob).text()); } catch { /* ниже */ }
+    if (!data?.orders?.length) return page('Перенос заказов', '<div class="err">Не похоже на файл заказов.</div>', { status: 400, back: '/crm/import' });
+    const r = await importOrders(d, data.orders);
+    if (r.added && d.actions) await d.actions.notifyAdmins(`📥 В CRM перенесено ${r.added} заказов из ваших переписок в Instagram. ${r.check} из них с пометкой ⚠️: сумма, статус или товары найдены автоматически и требуют проверки. Откройте CRM → Заказы → «⚠️ Проверить».`).catch(() => 0);
+    return page('Перенос заказов', `<div class="card">Перенесено: <b>${r.added}</b>, уже были: ${r.skipped}. Требуют проверки: ${r.check}.</div><a class="btn" href="/crm/orders?status=check">Открыть «Проверить»</a>`, { tab: 'orders', back: '/crm' });
+  }
   const m = path.match(/^\/crm\/o\/(\d+)$/);
   if (m) {
     const id = Number(m[1]);
@@ -415,6 +459,11 @@ export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Res
       let err: string | null = null;
       if (action === 'note') {
         o.note = value.slice(0, 2000) || undefined;
+        await d.store.set(`ord:${o.id}`, o, now + 400 * DAY);
+      } else if (action === 'verify' || action === 'notorder') {
+        // Проверка перенесённого заказа: «всё верно» снимает пометку, «не заказ» отменяет без сообщений клиенту
+        delete o.check;
+        if (action === 'notorder') { o.status = 'cancelled'; (o.history ??= []).push({ at: now, status: 'cancelled' }); o.note = [o.note, 'Не заказ (перенесено из переписки)'].filter(Boolean).join('\n'); }
         await d.store.set(`ord:${o.id}`, o, now + 400 * DAY);
       } else {
         err = d.actions ? await d.actions.run(id, action, value) : 'Бот не подключён';
