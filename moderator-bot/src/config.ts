@@ -23,6 +23,8 @@ export interface Config {
   assistantModel?: string;
   assistantMode: 'off' | 'draft' | 'auto';
   assistantPauseHours: number;
+  /** С какого момента помощник работает: с этой даты он изучает ответы Алии в директе (мс) */
+  assistantSince: number;
   /** Директ Instagram (необязательно): все четыре секрета должны быть заданы */
   instagram?: InstagramConfig;
   /** Заказы через бота: формула цены (курс, комиссия %, минимум ₽) и реквизиты для оплаты */
@@ -67,6 +69,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     assistantModel: env.ASSISTANT_MODEL?.trim() || undefined,
     assistantMode: (['off', 'draft', 'auto'] as const).find(m => m === env.ASSISTANT_MODE?.trim()) ?? 'draft',
     assistantPauseHours: int(env.ASSISTANT_PAUSE_HOURS, 12),
+    assistantSince: Date.parse(env.ASSISTANT_SINCE?.trim() || '2026-12-11T00:00:00Z') || Date.parse('2026-12-11T00:00:00Z'),
     instagram: env.INSTAGRAM_ACCOUNT_ID?.trim() && env.INSTAGRAM_TOKEN?.trim() && env.META_APP_SECRET?.trim() && env.INSTAGRAM_VERIFY_TOKEN?.trim()
       ? {
         accountId: env.INSTAGRAM_ACCOUNT_ID.trim(), token: env.INSTAGRAM_TOKEN.trim(), appSecret: env.META_APP_SECRET.trim(),

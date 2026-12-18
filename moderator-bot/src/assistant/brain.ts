@@ -12,7 +12,12 @@ export interface Decision {
   /** Для Алии: о чём вопрос и почему передано ей */
   reason: string;
 }
-export type Think = (history: Turn[], clientName?: string) => Promise<Decision>;
+/**
+ * learned.notes — дополнения к базе, которые Алия одобрила; learned.examples — её недавние правки черновиков
+ * (вопрос клиента и как она ответила на самом деле), помощник подражает им сразу.
+ */
+export interface Learned { notes?: string[]; examples?: { q: string; a: string }[] }
+export type Think = (history: Turn[], clientName?: string, learned?: Learned) => Promise<Decision>;
 
 export const DEFAULT_MODEL = 'claude-opus-5-5';
 
@@ -21,8 +26,8 @@ const SYSTEM = `Ты помощник Алии, байера из Таиланд
 Отвечай только тем, что написано в базе ответов ниже. Ничего не придумывай: ни цен, ни сроков, ни условий, ни наличия. Строки с пометкой [УТОЧНИТЬ] считай неизвестными.
 
 Выбери action:
-- "reply" — на вопрос есть ответ в базе (как заказать, сроки доставки, что можно заказать, как подобрать размер и т.п.), или это приветствие/благодарность, на которые можно ответить вежливо и предложить помощь.
-- "handoff" — во всех остальных случаях: клиент хочет оформить заказ или прислал ссылку/вещь, спрашивает цену конкретной вещи или наличие, торгуется, просит скидку, жалуется, спрашивает про свой заказ или посылку, пишет о чём-то личном или необычном, ответа нет в базе или там [УТОЧНИТЬ], либо ты не уверен. При handoff в reply напиши короткую естественную фразу, что Алия сейчас посмотрит и ответит (например: «Сейчас посмотрю и напишу вам 🙌»), а если в этой переписке такая фраза уже была — оставь reply пустым.
+- "reply" — на вопрос есть ответ в базе (как заказать, сроки доставки, что можно заказать, как подобрать размер и т.п.), или это приветствие/благодарность, на которые можно ответить вежливо и предложить помощь, или комплимент (на него только короткое «Спасибо ☺️» в стиле Алии, без ответных комплиментов и продолжения).
+- "handoff" — во всех остальных случаях: клиент хочет оформить заказ или прислал ссылку/вещь, спрашивает цену конкретной вещи или наличие, торгуется, просит скидку, жалуется, спрашивает про свой заказ или посылку, пишет о чём-то личном или необычном, ответа нет в базе или там [УТОЧНИТЬ], либо ты не уверен. Флирт, попытки познакомиться, настойчивые личные сообщения — handoff с пустым reply: это бизнес-страница. При handoff в reply напиши короткую естественную фразу, что Алия сейчас посмотрит и ответит (например: «Сейчас посмотрю и напишу вам 🙌»), а если в этой переписке такая фраза уже была — оставь reply пустым.
 
 В reason коротко (до 10 слов) напиши для Алии, о чём вопрос клиента.
 
@@ -65,7 +70,9 @@ export function toMessages(history: Turn[], clientName?: string): Anthropic.Beta
 export function claudeBrain(opts: { apiKey: string; model?: string; client?: Anthropic }): Think {
   const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey });
   const model = opts.model || DEFAULT_MODEL;
-  return async (history, clientName) => {
+  return async (history, clientName, learned) => {
+    const notes = learned?.notes;
+    const examples = learned?.examples;
     const messages = toMessages(history, clientName);
     if (!messages.length || messages[messages.length - 1].role !== 'user') {
       return { action: 'handoff', reply: '', reason: 'нет нового вопроса клиента' };
@@ -76,7 +83,12 @@ export function claudeBrain(opts: { apiKey: string; model?: string; client?: Ant
       // Если Claude откажется отвечать, запрос сам повторится на запасной модели
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }],
+      system: [
+        { type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } },
+        // Одобренные Алией дополнения: они новее базы и важнее её, если что-то расходится
+        ...(examples?.length ? [{ type: 'text' as const, text: `Как Алия недавно отвечала клиентам сама и как переписала черновики помощника (вопрос клиента → её ответ). Это образец: на похожие вопросы отвечай так же по смыслу и тону. Имена и детали конкретных клиентов не переноси:\n${examples.map(e => `- «${e.q}» → «${e.a}»`).join('\n')}` }] : []),
+        ...(notes?.length ? [{ type: 'text' as const, text: `Дополнения к базе ответов (новее базы; если расходятся с ней, верны дополнения):\n${notes.map(n => '- ' + n).join('\n')}` }] : []),
+      ],
       output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
       messages,
     });
