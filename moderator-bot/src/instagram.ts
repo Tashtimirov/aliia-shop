@@ -23,6 +23,8 @@ export interface IgMessage {
   isEcho: boolean;
   /** Сообщение с вложением/историей без текста */
   hasAttachment: boolean;
+  /** Ответ или реакция на сторис Алии (reply), отметка Алии в сторис клиента (mention) */
+  story?: 'reply' | 'mention';
 }
 
 const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -50,7 +52,7 @@ interface RawWebhook {
   object?: string;
   entry?: { id?: string; messaging?: {
     sender?: { id?: string }; recipient?: { id?: string };
-    message?: { mid?: string; text?: string; is_echo?: boolean; is_deleted?: boolean; attachments?: unknown[] };
+    message?: { mid?: string; text?: string; is_echo?: boolean; is_deleted?: boolean; attachments?: { type?: string }[]; reply_to?: { story?: { id?: string; url?: string } } };
   }[] }[];
 }
 
@@ -65,6 +67,7 @@ export function parseWebhook(json: unknown): IgMessage[] {
       out.push({
         senderId: m.sender.id, recipientId: m.recipient.id, mid: msg.mid,
         text: msg.text ?? '', isEcho: !!msg.is_echo, hasAttachment: !!msg.attachments?.length,
+        story: msg.reply_to?.story ? 'reply' : msg.attachments?.some(a => a.type === 'story_mention') ? 'mention' : undefined,
       });
     }
   }

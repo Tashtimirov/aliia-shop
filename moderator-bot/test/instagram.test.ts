@@ -250,3 +250,36 @@ test('Instagram: Алия сама ответила на комментарий 
   await t.handleComments([{ id: 'r1', text: 'Около 2 недель 🌷', fromId: IG.accountId, parentId: 'c1' }]);
   assert.ok(t.did('deleteMessage'));
 });
+
+test('разбор вебхука: ответ на сторис и отметка в сторис', () => {
+  const ev = (message: any) => ({ object: 'instagram', entry: [{ messaging: [{ sender: { id: CLIENT }, recipient: { id: IG.accountId }, message: { mid: 'm' + Math.random(), ...message } }] }] });
+  assert.equal(parseWebhook(ev({ text: '🔥', reply_to: { story: { id: 's1', url: 'https://cdn/x' } } }))[0].story, 'reply');
+  assert.equal(parseWebhook(ev({ attachments: [{ type: 'story_mention', payload: { url: 'https://cdn/y' } }] }))[0].story, 'mention');
+  assert.equal(parseWebhook(ev({ text: 'Привет' }))[0].story, undefined);
+});
+
+test('Instagram: реакция на сторис — черновик короткого ответа, даже в режиме «сам отвечает»', async () => {
+  const sent: any[] = [];
+  const fakeFetch = (async (url: string, init: any = {}) => {
+    if (!init.method || init.method === 'GET') {
+      if (url.includes('/conversations')) return new Response(JSON.stringify({ data: [{ messages: { data: [{ message: '😍', from: { id: CLIENT } }] } }] }), { status: 200 });
+      return new Response(JSON.stringify({ username: 'alena' }), { status: 200 });
+    }
+    sent.push({ url, body: JSON.parse(init.body ?? '{}') });
+    return new Response(JSON.stringify({ message_id: 'out' }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const asked: string[] = [];
+  const think: Think = async h => { asked.push(h.at(-1)!.text); return { action: 'reply', reply: 'Спасибо ☺️', reason: 'реакция на сторис' }; };
+  const t = biz({ think, fetch: fakeFetch, config: { assistantMode: 'auto', instagram: IG } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  const base = { senderId: CLIENT, recipientId: IG.accountId, isEcho: false, hasAttachment: false };
+  await t.handleInstagram([{ ...base, mid: 's1', text: '😍', story: 'reply' }]);
+  await t.handleInstagram([{ ...base, mid: 's2', text: '', hasAttachment: true, story: 'mention' }]);
+  assert.deepEqual(asked, ['[Ответ на вашу сторис] 😍', '[Отметил(а) вас в своей сторис]']);
+  assert.equal(sent.length, 0, 'сам не отправляет');
+  const cards = t.calls.filter(c => c.method === 'sendMessage' && /Предлагаю ответить/.test(c.payload.text));
+  assert.equal(cards.length, 2);
+  assert.match(cards[0].payload.text, /ответ на сторис/);
+  assert.match(cards[1].payload.text, /отметка в сторис/);
+});
