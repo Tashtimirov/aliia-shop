@@ -59,7 +59,11 @@ test('помощник: заказ уходит Алие, и помощник з
   await t.connect({ can_reply: true });
   t.clear();
   await t.dm(t.STRANGER, 'Хочу заказать вот эту кофту в M');
-  assert.equal(t.calls.filter(c => c.method === 'sendMessage').length, 0, 'в черновиках Алия и так видит сообщение');
+  const cards = t.calls.filter(c => c.method === 'sendMessage');
+  assert.equal(cards.length, 1, 'одна карточка «для вас» с заготовками, без черновика');
+  assert.match(cards[0].payload.text, /🙋/);
+  assert.ok(!/Предлагаю ответить/.test(cards[0].payload.text));
+  assert.ok(!sentAsAliia(t, /./));
   await t.dm(t.STRANGER, 'А доставка сколько?');
   assert.equal(f.seen.length, 1, 'после передачи Алие помощник молчит');
 });
@@ -208,4 +212,27 @@ test('обучение: правки Алии раз в неделю превр�
   t.clear();
   await t.pm(t.OWNER_CHAT, '/lessons', { entities: [{ type: 'bot_command', offset: 0, length: 8 }] });
   assert.match(t.lastText(), /1\. Доставка СДЭКом/);
+});
+
+test('заготовки: кнопка отправляет текст клиенту, текст меняется в /templates, реквизиты только заданные', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.dm(t.STRANGER, 'Сколько доставка?');
+  const kb = () => t.calls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1)!.payload.reply_markup.inline_keyboard.flat() as { text: string; callback_data: string }[];
+  assert.ok(kb().some(b => b.text === '📋 Условия'));
+  assert.ok(!kb().some(b => b.text === '💳 Реквизиты'), 'реквизитов по умолчанию нет');
+  await t.cb(t.OWNER, kb().find(b => b.text === '📦 Данные')!.callback_data);
+  assert.ok(sentAsAliia(t, /ФИО и номер телефона/));
+  assert.ok(t.calls.some(c => c.method === 'sendMessage' && /Предлагаю ответить/.test(c.payload.text)), 'черновик остаётся');
+
+  const cmd = (text: string) => t.pm(t.OWNER_CHAT, text, { entities: [{ type: 'bot_command', offset: 0, length: text.length }] });
+  await cmd('/templates');
+  await t.cb(t.OWNER, 'as:tple:pay');
+  await t.pm(t.OWNER_CHAT, 'Перевод на карту 0000, Алия');
+  assert.match(t.lastText(), /сохранена/);
+  await t.dm(778, 'Сколько доставка?');
+  const pay = kb().find(b => b.text === '💳 Реквизиты')!.callback_data;
+  t.clear();
+  await t.cb(t.OWNER, pay);
+  assert.ok(t.did('sendMessage', p => p.business_connection_id === t.CONN && /карту 0000/.test(p.text)));
 });
