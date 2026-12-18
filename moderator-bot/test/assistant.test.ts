@@ -236,3 +236,18 @@ test('заготовки: кнопка отправляет текст клие�
   await t.cb(t.OWNER, pay);
   assert.ok(t.did('sendMessage', p => p.business_connection_id === t.CONN && /карту 0000/.test(p.text)));
 });
+
+test('расчёт цены: клиент назвал цену в батах — в карточке рубли, клиенту только по кнопке', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  t.clear();
+  await t.dm(t.STRANGER, 'Сколько будет кофта за 1490 бат?');
+  const card = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!;
+  assert.match(card.payload.text, /1\s490 бат ≈ <b>5\.820₽<\/b> без доставки/);
+  assert.ok(!sentAsAliia(t, /./));
+  await t.cb(t.OWNER, callbackData(t, 'as:calc:'));
+  assert.ok(sentAsAliia(t, /примерно 5\.820₽ без доставки/));
+
+  await t.pm(t.OWNER_CHAT, '/calc 1490', { entities: [{ type: 'bot_command', offset: 0, length: 5 }] });
+  assert.match(t.lastText(), /5\.820₽/);
+});

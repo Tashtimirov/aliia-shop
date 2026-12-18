@@ -7,6 +7,7 @@ import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assi
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { claudeLessons, createLearning, type Suggest } from './assistant/learning.ts';
 import { registerOrders } from './orders/orders.ts';
+import { DEFAULT_PRICING, findThb, fmtThb, priceRub } from './orders/pricing.ts';
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
 import { claudePlan, type Plan } from './content/plan.ts';
@@ -216,6 +217,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   const think = deps.think ?? (config.anthropicApiKey ? claudeBrain({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const assistant = think ? createAssistant({ store, think, now, log, defaultMode: config.assistantMode, pauseHours: config.assistantPauseHours }) : null;
   const learning = createLearning(store, now);
+  const pricing = config.orderPricing ?? DEFAULT_PRICING;
   const suggest = deps.suggest ?? (config.anthropicApiKey ? claudeLessons({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined);
   const chatKey = (connId: string, chatId: number) => `tg:${connId}:${chatId}`;
   const igKey = (userId: string) => `ig:${userId}`;
@@ -223,7 +225,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   /** Куда отправлять ответ: личка Telegram через Business или директ Instagram */
   type Target = { kind: 'tg'; connId: string; chatId: number } | { kind: 'ig'; userId: string };
-  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string }
+  interface Draft { target: Target; text: string; cardId?: number; ownerChatId: number; /** вопрос клиента */ q?: string; /** расчёт по цене в батах из сообщения клиента */ calc?: number }
   const keyOf = (t: Target) => (t.kind === 'tg' ? chatKey(t.connId, t.chatId) : igKey(t.userId));
 
   async function sendTo(t: Target, text: string) {
@@ -301,15 +303,20 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
     const id = Math.random().toString(36).slice(2, 10);
     const draft: Draft = { target: m.target, text: res.kind === 'reply' ? res.text : '', ownerChatId: m.ownerChatId, q: m.text };
+    // Клиент назвал цену в батах: считаем рубли по той же формуле, что и бот заказов. Клиенту уходит только по кнопке Алии
+    const thb = findThb(m.text);
+    if (thb && thb >= 50) draft.calc = priceRub(thb, pricing);
+    const calcLine = draft.calc ? `\n💱 ${fmtThb(thb!)} ≈ <b>${rub(draft.calc)}</b> без доставки (курс ${pricing.thbRub}, комиссия ${pricing.commissionPct}%).` : '';
     try {
       const kb = new InlineKeyboard();
       if (res.kind === 'reply') kb.text('✅ Отправить', `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row();
+      if (draft.calc) kb.text('💱 Отправить расчёт', `as:calc:${id}`).row();
       await templateRow(kb, id);
       kb.row().text(res.kind === 'reply' ? '✋ Отвечу сама' : '✋ Убрать', `as:skip:${id}`);
       const card = await bot.api.sendMessage(m.ownerChatId,
         res.kind === 'reply'
-          ? `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`
-          : `🙋 ${m.whoHtml}: ${esc(res.reason || 'вопрос для вас')}${quote}\nОтветьте сами или отправьте заготовку кнопкой.`,
+          ? `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>${calcLine}`
+          : `🙋 ${m.whoHtml}: ${esc(res.reason || 'вопрос для вас')}${quote}${calcLine}\nОтветьте сами или отправьте заготовку кнопкой.`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: kb });
       draft.cardId = card.message_id;
     } catch (err) {
@@ -392,6 +399,30 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   });
   bot.callbackQuery('as:noop', ctx => ctx.answerCallbackQuery());
+
+  /** Цена как пишет Алия: 5.810₽ */
+  const rub = (n: number) => `${n.toLocaleString('ru-RU').replace(/\s/g, '.')}₽`;
+  const calcText = (n: number) => `По этой цене выйдет примерно ${rub(n)} без доставки. Точную сумму подтвержу, когда проверю наличие 🙂`;
+
+  bot.callbackQuery(/^as:calc:(\w+)$/, async ctx => {
+    const d = await store.get<Draft>(`as:d:${ctx.match[1]}`, now());
+    if (!d?.calc) return ctx.answerCallbackQuery({ text: 'Карточка устарела, ответьте в самом мессенджере' });
+    try {
+      await sendTo(d.target, calcText(d.calc));
+      await ctx.answerCallbackQuery({ text: `Отправлено: ≈ ${rub(d.calc)}` });
+    } catch (err) {
+      log('Помощник: не отправил расчёт', (err as Error).message);
+      await ctx.answerCallbackQuery({ text: 'Не получилось отправить. Ответьте в самом мессенджере.', show_alert: true });
+    }
+  });
+
+  // Калькулятор для Алии: «/calc 1490» → сколько это в рублях для клиента
+  bot.chatType('private').command('calc', async ctx => {
+    if (!await canManage(ctx.from.id)) return;
+    const n = findThb(ctx.match + ' бат');
+    if (!n) return ctx.reply('Напишите цену в батах, например: /calc 1490');
+    return ctx.reply(`${fmtThb(n)} ≈ ${rub(priceRub(n, pricing))} без доставки (курс ${pricing.thbRub}, комиссия ${pricing.commissionPct}%, минимум ${pricing.commissionMinRub}₽).`);
+  });
 
   bot.callbackQuery(/^as:tpl:(\w+):(\w+)$/, async ctx => {
     const [, key, id] = ctx.match;
