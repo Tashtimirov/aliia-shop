@@ -23,6 +23,9 @@ const DAY = 24 * 3600_000;
 const FOREVER = 100 * 365 * DAY;
 const EDITS_MAX = 60;
 export const LESSONS_MAX = 40;
+const EXAMPLES_MAX = 20;
+/** Пара «вопрос клиента → как на самом деле ответила Алия» */
+export interface Example { q: string; a: string }
 
 const same = (a: string, b: string) => a.replace(/\s+/g, ' ').trim().toLowerCase() === b.replace(/\s+/g, ' ').trim().toLowerCase();
 
@@ -34,7 +37,12 @@ export function createLearning(store: GuardStore, now: () => number) {
       const list = (await store.get<Edit[]>('as:edits', now())) ?? [];
       list.push({ q: e.q.slice(0, 600), draft: e.draft.slice(0, 1000), final: e.final.slice(0, 1000), at: now() });
       await store.set('as:edits', list.slice(-EDITS_MAX), now() + 30 * DAY);
+      // Примеры «вопрос → как ответила Алия» помощник видит сразу, не дожидаясь недельного разбора
+      const ex = (await store.get<Example[]>('as:examples', now())) ?? [];
+      ex.push({ q: e.q.slice(0, 300), a: e.final.slice(0, 400) });
+      await store.set('as:examples', ex.slice(-EXAMPLES_MAX), now() + 90 * DAY);
     },
+    async examples() { return (await store.get<Example[]>('as:examples', now())) ?? []; },
     async edits() { return (await store.get<Edit[]>('as:edits', now())) ?? []; },
     async clearEdits() { await store.del('as:edits'); },
 

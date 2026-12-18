@@ -151,8 +151,10 @@ test('claudeBrain: разбирает ответ, отказ и мусор пе�
 
 test('обучение: правки Алии раз в неделю превращаются в предложения для базы, добавляется только одобренное', async () => {
   const notes: (string[] | undefined)[] = [];
-  const think: Think = async (history, _name, n) => {
-    notes.push(n);
+  const examples: any[] = [];
+  const think: Think = async (history, _name, l) => {
+    notes.push(l?.notes);
+    examples.push(structuredClone(l?.examples));
     return { action: 'reply', reply: 'Доставка 5–15 дней до двери 🙌', reason: 'сроки' };
   };
   const got: { edits: any[]; lessons: string[] }[] = [];
@@ -172,6 +174,16 @@ test('обучение: правки Алии раз в неделю превр�
   await t.dm(t.STRANGER, 'А в Казань доставка?');
   await t.cb(t.OWNER, callbackData(t, 'as:skip:'));
   await t.dm(t.OWNER, 'В Казань тоже около 2 недель 🙂');
+
+  // Правки сразу становятся образцом для следующих ответов, не дожидаясь недели
+  // (в этом чате помощник на паузе после ответа Алии, поэтому вопрос из другого чата)
+  await t.bot.handleUpdate({ update_id: 99_998, business_message: { business_connection_id: t.CONN, message_id: 8, date: 0,
+    chat: { id: 778, type: 'private', first_name: 'n' }, from: { id: 778, is_bot: false, first_name: 'N' }, text: 'А в Сочи?' } } as any);
+  assert.equal(examples.length, 3);
+  assert.deepEqual(examples.at(-1), [
+    { q: 'Сколько идёт доставка?', a: 'Около 2 недель до пункта СДЭК 🌷' },
+    { q: 'А в Казань доставка?', a: 'В Казань тоже около 2 недель 🙂' },
+  ]);
 
   await t.tick(24 * 3600_000);
   assert.equal(got.length, 0, 'раньше недели не предлагает');

@@ -58,6 +58,13 @@ export function createAssistant(deps: AssistantDeps) {
   }
   const isPaused = async (chat: string) => !!(await store.get(pKey(chat), now()));
 
+  async function learned() {
+    return {
+      notes: (await store.get<string[]>('as:lessons', now())) ?? [],
+      examples: (await store.get<{ q: string; a: string }[]>('as:examples', now())) ?? [],
+    };
+  }
+
   return {
     getMode,
     setMode,
@@ -89,8 +96,7 @@ export function createAssistant(deps: AssistantDeps) {
       if (isReaction(clean)) return { kind: 'skip', why: 'reaction' };
       let d: Decision;
       try {
-        const notes = (await store.get<string[]>('as:lessons', now())) ?? [];
-        d = await deps.think(turns, clientName, notes);
+        d = await deps.think(turns, clientName, await learned());
       } catch (err) {
         log('Помощник: ошибка Claude', (err as Error).message);
         return { kind: 'skip', why: 'error' };
