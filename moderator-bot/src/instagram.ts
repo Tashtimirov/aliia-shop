@@ -85,6 +85,19 @@ export async function sendText(cfg: InstagramConfig, recipientId: string, text: 
   return data.message_id;
 }
 
+/** Отправить картинку по ссылке (например, таблицу размеров). Тоже только в окне 24 ч */
+export async function sendImage(cfg: InstagramConfig, recipientId: string, url: string, f: Fetch = fetch): Promise<void> {
+  const res = await f(`${cfg.apiBase}/${cfg.accountId}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.token}` },
+    body: JSON.stringify({ recipient: { id: recipientId }, message: { attachment: { type: 'image', payload: { url } } } }),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({})) as { error?: { message?: string } };
+    throw new Error(`Instagram: ${data.error?.message ?? res.status}`);
+  }
+}
+
 export interface IgTurn { fromAliia: boolean; text: string; time: string }
 
 /**

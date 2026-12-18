@@ -251,3 +251,30 @@ test('расчёт цены: клиент назвал цену в батах �
   await t.pm(t.OWNER_CHAT, '/calc 1490', { entities: [{ type: 'bot_command', offset: 0, length: 5 }] });
   assert.match(t.lastText(), /5\.820₽/);
 });
+
+test('таблицы размеров: Алия добавляет фото, на вопрос о размере кнопка отправляет таблицу клиенту', async () => {
+  const t = biz({ think: fakeThink().think, config: { assistantMode: 'draft' } });
+  await t.connect({ can_reply: true });
+  await t.pm(t.OWNER_CHAT, '/sizes', { entities: [{ type: 'bot_command', offset: 0, length: 6 }] });
+  await t.cb(t.OWNER, 'as:szadd');
+  const photo = (caption: string, n: number) => t.bot.handleUpdate({ update_id: 70_000 + n, message: { message_id: 70_000 + n, date: 0,
+    chat: { id: t.OWNER_CHAT, type: 'private', first_name: 'A' }, from: { id: t.OWNER, is_bot: false, first_name: 'A' },
+    photo: [{ file_id: `chart${n}`, file_unique_id: `u${n}`, width: 9, height: 9 }], caption } } as any);
+  await photo('Uniqlo брюки на флисе женские', 1);
+  await photo('Пуховики Uniqlo', 2);
+  assert.match(t.lastText(), /Сохранила таблицу «Пуховики Uniqlo»/);
+  assert.ok(!t.calls.some(c => c.method === 'sendMessage' && /Ваш заказ/.test(c.payload.text ?? '')), 'фото не ушло в корзину заказа');
+
+  t.clear();
+  await t.dm(t.STRANGER, 'Какой размер брюк брать на рост 170?');
+  const kb = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!.payload.reply_markup.inline_keyboard.flat() as any[];
+  const sz = kb.filter(b => b.callback_data.startsWith('as:sz:'));
+  assert.equal(sz[0].text, '📏 Uniqlo брюки на флисе женские', 'сначала подходящая по названию');
+  await t.cb(t.OWNER, sz[0].callback_data);
+  assert.ok(t.did('sendPhoto', p => p.business_connection_id === t.CONN && p.chat_id === t.STRANGER && p.photo === 'chart1'));
+
+  t.clear();
+  await t.dm(777, 'Сколько доставка?');
+  const kb2 = t.calls.find(c => c.method === 'sendMessage' && c.payload.reply_markup)!.payload.reply_markup.inline_keyboard.flat() as any[];
+  assert.ok(!kb2.some(b => b.callback_data.startsWith('as:sz:')), 'не к вопросу о размере — без таблиц');
+});
