@@ -4,6 +4,7 @@ import type { GuardStore } from '../store.ts';
 import { ICON_180, ICON_192, ICON_512 } from './icons.ts';
 import type { Order, Status } from './orders.ts';
 import { STATUS_TITLES } from './orders.ts';
+import { sealKey } from './sealed.ts';
 import { DEFAULT_PRICING, fmtRub, fmtThb, type Pricing } from './pricing.ts';
 
 export interface CrmActions {
@@ -374,6 +375,8 @@ export async function handleCrm(req: Request, url: URL, d: CrmDeps): Promise<Res
   const now = d.now();
 
   // Файлы приложения доступны без входа: без них телефон не предложит установку
+  // Открытый ключ для зашифрованного переноса заказов (закрытый остаётся в базе воркера)
+  if (path === '/crm/sealkey') return new Response(JSON.stringify(await sealKey(d.store, now)), { headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
   if (path === '/crm/manifest.webmanifest') return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
   if (path === '/crm/sw.js') return new Response(SW, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } });
   if (path === '/crm/icon-180.png' || path === '/crm/icon-192.png' || path === '/crm/icon-512.png') {

@@ -6,6 +6,7 @@ import type { GuardStore } from './store.ts';
 import { createAssistant, MODE_TITLES, MODES, type Mode } from './assistant/assistant.ts';
 import { claudeBrain, type Think, type Turn } from './assistant/brain.ts';
 import { claudeLessons, createLearning, type Suggest } from './assistant/learning.ts';
+import { runSealedImport } from './orders/sealed.ts';
 import { registerOrders, STATUS_TITLES, type Order } from './orders/orders.ts';
 import { DEFAULT_PRICING, findThb, fmtThb, priceRub } from './orders/pricing.ts';
 import { createContent } from './content/content.ts';
@@ -1136,6 +1137,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await proposeLessons().catch(err => log('Обучение: ошибка', (err as Error).message));
     await learnFromHistory().catch(err => log('Обучение: ошибка', (err as Error).message));
     await orders.ensureCrmMenu().catch(err => log('CRM: кнопка', (err as Error).message));
+    await runSealedImport(store, now(), t => orders.actions.notifyAdmins(t)).then(r => r && log('CRM: перенос заказов', r)).catch(err => log('CRM: перенос заказов не удался', (err as Error).message));
     try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();
