@@ -36,6 +36,7 @@ export function setup(extra: { think?: Think; suggest?: Suggest; review?: Review
       if (payload.chat_id === GROUP) return { ok: true, result: { id: GROUP, type: 'supergroup', permissions: { can_send_messages: true } } } as any;
       return type ? { ok: true, result: { id: -1, type } } as any : { ok: false, error_code: 400, description: 'chat not found' } as any;
     }
+    if (method === 'getFile') return { ok: true, result: { file_id: payload.file_id, file_unique_id: 'u', file_path: `docs/${payload.file_id}` } } as any;
     if (method.startsWith('send')) return { ok: true, result: { message_id: ++mid, date: 0, chat: { id: payload.chat_id }, text: payload.text } } as any;
     return { ok: true, result: true } as any;
   });

@@ -172,6 +172,7 @@ function homePage(list: Order[], d: CrmDeps) {
   return page('Aliiabuyer', `
 <div class="card" id="install"><b>Установите приложение</b><div class="muted">iPhone: кнопка «Поделиться» → «На экран Домой». Android: меню ⋮ → «Установить приложение».</div></div>
 <script>if(!matchMedia('(display-mode: standalone)').matches&&!navigator.standalone)document.getElementById('install').style.display='block'</script>
+${list.length ? '' : `<div class="card"><b>Заказов пока нет</b><div class="muted">Новые заказы появятся здесь, когда клиенты оформят их через бота. Старые заказы из переписок Instagram можно перенести файлом.</div><div style="height:8px"></div><a class="btn" href="/crm/import">Перенести заказы из переписок</a></div>`}
 <h2>Сделать сейчас</h2><div class="grid">${tile('new', 'указать сумму')}${tile('paid_claimed', 'проверить оплату')}${tile('paid', 'выкупить')}${tile('bought', 'отправить')}</div>
 ${urgent.length ? `<h2>Ждут больше суток</h2><div class="list">${urgent.map(o => orderItem(o, now)).join('')}</div>` : ''}
 <h2>${MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()}</h2>
@@ -185,7 +186,7 @@ ${urgent.length ? `<h2>Ждут больше суток</h2><div class="list">${
 <h2>Новые заказы за 30 дней · ${total30}</h2><div class="card"><svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Новые заказы по дням">${bars}
 <text x="0" y="${H - 2}">${local(days[0].start + TZ).toISOString().slice(8, 10)}.${local(days[0].start + TZ).toISOString().slice(5, 7)}</text><text x="${W}" y="${H - 2}" text-anchor="end">сегодня</text></svg></div>
 ${top.length ? `<h2>Лучшие клиенты месяца</h2><div class="card">${top.map(([id, c]) => `<div class="row"><a href="/crm/orders?status=all&client=${id}">${esc(c.name)}</a><span class="muted">${c.n} · ${fmtRub(c.rub)}</span></div>`).join('')}</div>` : ''}
-<p class="muted">Доход считается как оплата клиента по реальному курсу ${String(d.realRate ?? 2.7).replace('.', ',')} ₽ минус цена товаров по сайту. Учтены заказы из бота.</p>`, { tab: 'home' });
+<p class="muted">Доход считается как оплата клиента по реальному курсу ${String(d.realRate ?? 2.7).replace('.', ',')} ₽ минус цена товаров по сайту. Учтены заказы из бота и перенесённые из переписок. <a href="/crm/import">Перенести заказы</a></p>`, { tab: 'home' });
 }
 
 function ordersPage(list: Order[], status: string, q: string, client: string, now: number) {
