@@ -7,6 +7,8 @@ export const COMMANDS: { scope: BotCommandScope; commands: BotCommand[] }[] = [
     { command: 'order', description: 'Оформить заказ' },
     { command: 'orders', description: 'Открытые заказы (для Алии)' },
     { command: 'crm', description: 'Ссылка на CRM: все заказы и клиенты (для Алии)' },
+    { command: 'content', description: 'Статистика постов и сторис Instagram (для Алии)' },
+    { command: 'plan', description: 'Контент-план на неделю (для Алии)' },
     { command: 'assistant', description: 'ИИ-помощник в личке: включить или выключить' },
     { command: 'lessons', description: 'Чему помощник научился по вашим правкам' },
     { command: 'id', description: 'Узнать свой Telegram id' },

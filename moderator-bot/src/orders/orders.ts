@@ -14,6 +14,8 @@ export interface Order {
   thb?: number; rub?: number; track?: string; createdAt: number; cardId?: number; cardChat?: number;
   /** Заметка Алии из CRM, клиент её не видит */
   note?: string;
+  /** История статусов для CRM */
+  history?: { at: number; status: Status }[];
 }
 interface Awaiting { kind: 'price' | 'track'; id: number }
 
@@ -26,6 +28,8 @@ export interface OrdersDeps {
   ownerChat: () => Promise<number | null>;
   /** Может ли человек вести заказы (Алия, Ильдар) */
   canManage: (userId: number) => Promise<boolean>;
+  /** Все, кому можно прислать код входа в CRM (Алия, TRUSTED_IDS) */
+  adminChats?: () => Promise<number[]>;
   pricing?: Pricing;
   /** Реквизиты для оплаты, если заданы: бот покажет их вместе с суммой */
   paymentDetails?: string;
@@ -59,6 +63,7 @@ export function registerOrders(d: OrdersDeps) {
   const saveCart = (uid: number, c: Cart) => store.set(`ord:cart:${uid}`, c, now() + CART_TTL);
   const getOrder = (id: number) => store.get<Order>(`ord:${id}`, now());
   const saveOrder = (o: Order) => store.set(`ord:${o.id}`, o, now() + ORDER_TTL);
+  const setStatus = (o: Order, status: Status) => { o.status = status; (o.history ??= []).push({ at: now(), status }); };
 
   async function openIds(): Promise<number[]> { return (await store.get<number[]>('ord:open', now())) ?? []; }
   async function setOpen(id: number, open: boolean) {
@@ -162,7 +167,7 @@ export function registerOrders(d: OrdersDeps) {
     await store.set('ord:seq', id, now() + 10 * 365 * DAY);
     const order: Order = {
       id, userId: from.id, name: [from.first_name, from.last_name].filter(Boolean).join(' ') || 'Клиент',
-      username: from.username, items: c.items, status: 'new', createdAt: now(),
+      username: from.username, items: c.items, status: 'new', createdAt: now(), history: [{ at: now(), status: 'new' }],
     };
     await saveOrder(order);
     await setOpen(id, true);
@@ -177,7 +182,7 @@ export function registerOrders(d: OrdersDeps) {
     const o = await getOrder(Number(ctx.match[1]));
     if (!o || o.userId !== ctx.from.id) return ctx.answerCallbackQuery({ text: 'Заказ не найден' });
     if (o.status !== 'priced') return ctx.answerCallbackQuery({ text: 'Уже отмечено' });
-    o.status = 'paid_claimed';
+    setStatus(o, 'paid_claimed');
     await saveOrder(o);
     await ctx.answerCallbackQuery({ text: 'Спасибо! Алия проверит оплату' });
     await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
@@ -255,51 +260,74 @@ export function registerOrders(d: OrdersDeps) {
     if (o) await ask(ctx, o, 'track', `Заказ №${o.id}: пришлите трек-номер посылки.`);
   });
 
-  async function onAdminReply(ctx: Context, w: Awaiting, text: string) {
-    const o = await getOrder(w.id);
-    const chat = ctx.chat!.id;
-    if (!o) { await store.del(`ord:await:${chat}`); return ctx.reply('Заказ не найден.'); }
-    if (w.kind === 'price') {
-      const a = parseAmount(text);
-      if (!a) return ctx.reply('Не понял сумму. Напишите число в батах, например «1490», или в рублях: «5800 ₽».');
-      await store.del(`ord:await:${chat}`);
-      o.thb = a.thb;
-      o.rub = a.rub ?? priceRub(a.thb!, pricing);
-      o.status = 'priced';
-      await saveOrder(o);
-      const pay = d.paymentDetails ? `\n\nОплата:\n${esc(d.paymentDetails)}` : '\n\nРеквизиты для оплаты пришлёт Алия.';
-      await toClient(o, `Алия проверила заказ №${o.id} ✅\n\nСумма: <b>${fmtRub(o.rub)}</b> без доставки.\n`
-        + `Заказ оформляется по 100% предоплате. Доставка считается по весу и оплачивается после получения трек-номера.${pay}`,
-      new InlineKeyboard().text('✅ Я оплатил(а)', `ord:paidclaim:${o.id}`));
-      await updateCard(o);
-      return ctx.reply(`Клиенту отправлена сумма ${fmtRub(o.rub)} по заказу №${o.id}.`);
-    }
-    await store.del(`ord:await:${chat}`);
-    o.track = text.slice(0, 100);
-    o.status = 'shipped';
+  // Действия с заказом: одни и те же для кнопок в Telegram и для приложения CRM. Возвращают текст ошибки или null.
+  async function doPrice(o: Order, text: string): Promise<string | null> {
+    const a = parseAmount(text);
+    if (!a) return 'Не понял сумму. Напишите число в батах, например «1490», или в рублях: «5800 ₽».';
+    o.thb = a.thb;
+    o.rub = a.rub ?? priceRub(a.thb!, pricing);
+    setStatus(o, 'priced');
+    await saveOrder(o);
+    const pay = d.paymentDetails ? `\n\nОплата:\n${esc(d.paymentDetails)}` : '\n\nРеквизиты для оплаты пришлёт Алия.';
+    await toClient(o, `Алия проверила заказ №${o.id} ✅\n\nСумма: <b>${fmtRub(o.rub)}</b> без доставки.\n`
+      + `Заказ оформляется по 100% предоплате. Доставка считается по весу и оплачивается после получения трек-номера.${pay}`,
+    new InlineKeyboard().text('✅ Я оплатил(а)', `ord:paidclaim:${o.id}`));
+    await updateCard(o);
+    return null;
+  }
+
+  async function doShip(o: Order, track: string): Promise<string | null> {
+    if (!track.trim()) return 'Нужен трек-номер.';
+    o.track = track.trim().slice(0, 100);
+    setStatus(o, 'shipped');
     await saveOrder(o);
     await setOpen(o.id, false);
     const cdek = /^\d{8,14}$/.test(o.track) ? `\nОтследить: https://www.cdek.ru/ru/tracking?order_id=${o.track}` : '';
     await toClient(o, `Заказ №${o.id} отправлен 📦\nТрек-номер: <code>${esc(o.track)}</code>${cdek}\n\nСпасибо, что заказываете у Алии ❤️`);
     await updateCard(o);
-    return ctx.reply(`Трек отправлен клиенту, заказ №${o.id} закрыт.`);
+    return null;
   }
 
-  const step = (status: Status, clientText: (o: Order) => string, close = false) => async (ctx: Context & { match: RegExpMatchArray | string | undefined }) => {
+  const STEPS = {
+    paid: { from: ['priced', 'paid_claimed'], text: (o: Order) => `Оплата заказа №${o.id} получена ✅ Алия выкупает товары.` },
+    bought: { from: ['paid'], text: (o: Order) => `Заказ №${o.id} выкуплен 🛍 Скоро отправим и пришлём трек-номер.` },
+    na: { from: ['new'], text: (o: Order) => `К сожалению, товаров из заказа №${o.id} сейчас нет в наличии 😔 Напишите Алии, она подскажет замену.` },
+    cancel: { from: ['new', 'priced', 'paid_claimed', 'paid'], text: (o: Order) => `Заказ №${o.id} отменён. Если это ошибка, напишите Алии.` },
+  } satisfies Record<string, { from: Status[]; text: (o: Order) => string }>;
+  type Step = keyof typeof STEPS;
+
+  async function doStep(o: Order, step: Step): Promise<string | null> {
+    if (!(STEPS[step].from as Status[]).includes(o.status)) return `Заказ уже ${STATUS_TITLES[o.status].replace(/^\S+ /, '')}.`;
+    const status: Status = step === 'na' || step === 'cancel' ? 'cancelled' : step;
+    setStatus(o, status);
+    await saveOrder(o);
+    if (status === 'cancelled') await setOpen(o.id, false);
+    await toClient(o, STEPS[step].text(o));
+    await updateCard(o);
+    return null;
+  }
+
+  async function onAdminReply(ctx: Context, w: Awaiting, text: string) {
+    const o = await getOrder(w.id);
+    const chat = ctx.chat!.id;
+    if (!o) { await store.del(`ord:await:${chat}`); return ctx.reply('Заказ не найден.'); }
+    const err = w.kind === 'price' ? await doPrice(o, text) : await doShip(o, text);
+    if (err) return ctx.reply(err);
+    await store.del(`ord:await:${chat}`);
+    return ctx.reply(w.kind === 'price' ? `Клиенту отправлена сумма ${fmtRub(o.rub!)} по заказу №${o.id}.` : `Трек отправлен клиенту, заказ №${o.id} закрыт.`);
+  }
+
+  const step = (name: Step) => async (ctx: Context & { match: RegExpMatchArray | string | undefined }) => {
     const o = await adminOrder(ctx);
     if (!o) return;
-    o.status = status;
-    await saveOrder(o);
-    if (close) await setOpen(o.id, false);
-    await ctx.answerCallbackQuery({ text: STATUS_TITLES[status] });
-    await toClient(o, clientText(o));
-    await updateCard(o);
+    const err = await doStep(o, name);
+    await ctx.answerCallbackQuery({ text: err ?? STATUS_TITLES[o.status] });
   };
 
-  bot.callbackQuery(/^ord:paid:(\d+)$/, step('paid', o => `Оплата заказа №${o.id} получена ✅ Алия выкупает товары.`));
-  bot.callbackQuery(/^ord:bought:(\d+)$/, step('bought', o => `Заказ №${o.id} выкуплен 🛍 Скоро отправим и пришлём трек-номер.`));
-  bot.callbackQuery(/^ord:na:(\d+)$/, step('cancelled', o => `К сожалению, товаров из заказа №${o.id} сейчас нет в наличии 😔 Напишите Алии, она подскажет замену.`, true));
-  bot.callbackQuery(/^ord:cancel:(\d+)$/, step('cancelled', o => `Заказ №${o.id} отменён. Если это ошибка, напишите Алии.`, true));
+  bot.callbackQuery(/^ord:paid:(\d+)$/, step('paid'));
+  bot.callbackQuery(/^ord:bought:(\d+)$/, step('bought'));
+  bot.callbackQuery(/^ord:na:(\d+)$/, step('na'));
+  bot.callbackQuery(/^ord:cancel:(\d+)$/, step('cancel'));
 
   priv.command('orders', async ctx => {
     if (!await d.canManage(ctx.from.id) && ctx.from.id !== await d.ownerChat()) return;
@@ -320,6 +348,23 @@ export function registerOrders(d: OrdersDeps) {
       { link_preview_options: { is_disabled: true } });
   });
 
-  return { getOrder, sendCard };
+  /** API для приложения CRM */
+  const actions = {
+    async run(id: number, action: string, value = ''): Promise<string | null> {
+      const o = await getOrder(id);
+      if (!o) return 'Заказ не найден';
+      if (action === 'price') return doPrice(o, value);
+      if (action === 'ship') return o.status === 'bought' ? doShip(o, value) : 'Сначала отметьте «Выкуплено».';
+      if (action in STEPS) return doStep(o, action as Step);
+      return 'Неизвестное действие';
+    },
+    async notifyAdmins(text: string) {
+      const chats = d.adminChats ? await d.adminChats() : [await d.ownerChat()].filter((x): x is number => !!x);
+      for (const c of chats) await bot.api.sendMessage(c, text).catch(err => log('CRM: код не доставлен', (err as Error).message));
+      return chats.length;
+    },
+  };
+
+  return { getOrder, sendCard, actions };
 }
 

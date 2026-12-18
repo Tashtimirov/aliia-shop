@@ -4,21 +4,23 @@ import { DEFAULT_ALLOWED_LINKS, DEFAULT_ALLOWED_USERNAMES, type Config } from '.
 import { MemoryStore } from '../src/store.ts';
 import type { Think } from '../src/assistant/brain.ts';
 import type { Suggest } from '../src/assistant/learning.ts';
+import type { Review } from '../src/content/review.ts';
+import type { Plan } from '../src/content/plan.ts';
 
 export const GROUP = -100500, ALIIA = 100, CLIENT = 200, SPAMMER = 300, BOT_ID = 1;
 const config: Config = {
   token: 'test', groupIds: [GROUP], trustedIds: [], allowedLinks: DEFAULT_ALLOWED_LINKS,
   allowedUsernames: DEFAULT_ALLOWED_USERNAMES, captchaTimeoutSec: 120, floodMax: 5, floodWindowSec: 10,
-  repeatMax: 3, repeatWindowMin: 10, muteMin: 60, strikesToBan: 3, assistantMode: 'off', assistantPauseHours: 12,
+  repeatMax: 3, repeatWindowMin: 10, muteMin: 60, strikesToBan: 3, assistantMode: 'off', assistantPauseHours: 12, contentReviewTo: 'trusted',
 };
 
 export const user = (id: number, extra: any = {}) => ({ id, is_bot: false, first_name: `U${id}`, ...extra });
 
-export function setup(extra: { think?: Think; suggest?: Suggest; config?: Partial<Config>; fetch?: typeof fetch } = {}) {
+export function setup(extra: { think?: Think; suggest?: Suggest; review?: Review; plan?: Plan; config?: Partial<Config>; fetch?: typeof fetch } = {}) {
   let clock = 1_700_000_000_000;
   const logs: unknown[][] = [];
   const store = new MemoryStore();
-  const { bot, runJobs, handleInstagram } = createBot({ config: { ...config, ...extra.config }, store, now: () => clock, log: (...a) => logs.push(a), think: extra.think, suggest: extra.suggest, fetch: extra.fetch }, {
+  const { bot, runJobs, handleInstagram, orders } = createBot({ config: { ...config, ...extra.config }, store, now: () => clock, log: (...a) => logs.push(a), think: extra.think, suggest: extra.suggest, review: extra.review, plan: extra.plan, fetch: extra.fetch }, {
     botInfo: { id: BOT_ID, is_bot: true, first_name: 'Guard', username: 'aliiabuyer_bot', can_join_groups: true,
       can_read_all_group_messages: true, supports_inline_queries: false, can_connect_to_business: false,
       has_main_web_app: false } as any,
@@ -56,7 +58,7 @@ export function setup(extra: { think?: Think; suggest?: Suggest; config?: Partia
   const lastText = () => calls.filter(c => c.method === 'sendMessage').at(-1)?.payload.text as string;
   const clear = () => { calls.length = 0; };
   const pending = (userId: number) => store.get(`pending:${GROUP}:${userId}`, clock);
-  return { bot, handleInstagram, store, pending, calls, msg, pm, join, cb, tick, did, lastText, clear, logs };
+  return { bot, handleInstagram, orders, store, pending, calls, msg, pm, join, cb, tick, did, lastText, clear, logs };
 }
 
 export function biz(extra: Parameters<typeof setup>[0] = {}) {
