@@ -247,6 +247,24 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
   }
 
+  // ---------- Заготовки: тексты, которые Алия пишет клиентам снова и снова ----------
+  // Взяты из её переписок. Кнопка в карточке отправляет текст клиенту сразу. Тексты меняются командой /templates.
+  const TEMPLATES: { key: string; label: string; text: string }[] = [
+    { key: 'cond', label: '📋 Условия', text: 'Заказ оформляется по 100% предоплате, стоимость за доставку рассчитываем и оплачиваем после получения трек-номера.\n\nДоставка СДЭКом в пункт выдачи около 15 дней по России, в зависимости от региона.' },
+    { key: 'data', label: '📦 Данные', text: 'Напишите мне, пожалуйста, одним сообщением полностью ФИО и номер телефона, адрес пункта выдачи СДЭК 🙏🏼' },
+    { key: 'customs', label: '🛃 Таможня', text: 'Когда заказ поступит на таможню, придёт СМС от СДЭК для заполнения ваших персональных данных, если их нет в базе.' },
+    { key: 'pay', label: '💳 Реквизиты', text: '' }, // только то, что задала Алия (/templates) или PAYMENT_DETAILS
+  ];
+  async function templateText(key: string) {
+    const own = await store.get<string>(`tpl:${key}`, now());
+    if (own) return own;
+    if (key === 'pay') return config.paymentDetails ?? '';
+    return TEMPLATES.find(t => t.key === key)?.text ?? '';
+  }
+  async function templateRow(kb: InlineKeyboard, id: string) {
+    for (const t of TEMPLATES) if (await templateText(t.key)) kb.text(t.label, `as:tpl:${t.key}:${id}`);
+  }
+
   /** Чат с ботом, куда приходят черновики: личка Алии с ботом (узнаём из Telegram Business) */
   async function ownerChat(): Promise<number | null> {
     return (await store.get<number>('as:ownerchat', now())) ?? config.trustedIds[0] ?? null;
@@ -278,15 +296,21 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       }
       return;
     }
-    if (res.kind === 'handoff') return; // в режиме черновиков Алия и так видит сообщение у себя
+    // Вопрос для Алии (заказ, цена, посылка): без черновика, но с кнопками-заготовками, если она их не выключила
+    if (res.kind === 'handoff' && await store.get('tpl:handoff:off', now())) return;
 
     const id = Math.random().toString(36).slice(2, 10);
-    const draft: Draft = { target: m.target, text: res.text, ownerChatId: m.ownerChatId, q: m.text };
+    const draft: Draft = { target: m.target, text: res.kind === 'reply' ? res.text : '', ownerChatId: m.ownerChatId, q: m.text };
     try {
+      const kb = new InlineKeyboard();
+      if (res.kind === 'reply') kb.text('✅ Отправить', `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row();
+      await templateRow(kb, id);
+      kb.row().text(res.kind === 'reply' ? '✋ Отвечу сама' : '✋ Убрать', `as:skip:${id}`);
       const card = await bot.api.sendMessage(m.ownerChatId,
-        `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`,
-        { parse_mode: 'HTML', link_preview_options: { is_disabled: true },
-          reply_markup: new InlineKeyboard().text('✅ Отправить', `as:send:${id}`).text('✏️ Править', `as:edit:${id}`).row().text('✋ Отвечу сама', `as:skip:${id}`) });
+        res.kind === 'reply'
+          ? `💬 ${m.whoHtml}:${quote}\nПредлагаю ответить:\n<blockquote>${esc(res.text)}</blockquote>`
+          : `🙋 ${m.whoHtml}: ${esc(res.reason || 'вопрос для вас')}${quote}\nОтветьте сами или отправьте заготовку кнопкой.`,
+        { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: kb });
       draft.cardId = card.message_id;
     } catch (err) {
       log('Помощник: не отправил черновик', (err as Error).message);
@@ -369,6 +393,52 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   });
   bot.callbackQuery('as:noop', ctx => ctx.answerCallbackQuery());
 
+  bot.callbackQuery(/^as:tpl:(\w+):(\w+)$/, async ctx => {
+    const [, key, id] = ctx.match;
+    const d = await store.get<Draft>(`as:d:${id}`, now());
+    const text = await templateText(key);
+    if (!d || !text) return ctx.answerCallbackQuery({ text: 'Карточка устарела, ответьте в самом мессенджере' });
+    try {
+      await sendTo(d.target, text);
+      await ctx.answerCallbackQuery({ text: `Отправлено: ${TEMPLATES.find(t => t.key === key)?.label ?? ''}` });
+    } catch (err) {
+      log('Помощник: не отправил заготовку', (err as Error).message);
+      await ctx.answerCallbackQuery({ text: d.target.kind === 'tg' ? 'Не получилось отправить. Разрешите боту «Отвечать на сообщения» в Telegram Business.' : 'Не получилось отправить: Instagram не принял ответ (прошло больше 24 ч или токен устарел).', show_alert: true });
+    }
+  });
+
+  async function templatesCard() {
+    const kb = new InlineKeyboard();
+    const lines: string[] = [];
+    for (const t of TEMPLATES) {
+      const text = await templateText(t.key);
+      lines.push(`<b>${t.label}</b>\n${text ? esc(text) : '<i>не задано: кнопка не показывается</i>'}`);
+      kb.text(`✏️ ${t.label}`, `as:tple:${t.key}`).row();
+    }
+    const off = !!(await store.get('tpl:handoff:off', now()));
+    kb.text(off ? '🔕 К вопросам «для вас»: выключены' : '🔔 К вопросам «для вас»: включены', 'as:tplh');
+    return { text: `Заготовки: кнопка в карточке сразу отправляет текст клиенту.\n\n${lines.join('\n\n')}\n\nЧтобы изменить, нажмите ✏️ и пришлите новый текст. «-» вернёт текст по умолчанию.`, kb };
+  }
+  bot.chatType('private').command('templates', async ctx => {
+    if (!await canManage(ctx.from.id)) return;
+    const c = await templatesCard();
+    return ctx.reply(c.text, { parse_mode: 'HTML', reply_markup: c.kb });
+  });
+  bot.callbackQuery(/^as:tple:(\w+)$/, async ctx => {
+    if (!await canManage(ctx.from.id) || !TEMPLATES.some(t => t.key === ctx.match[1])) return ctx.answerCallbackQuery();
+    await store.set(`tpl:editing:${ctx.from.id}`, ctx.match[1], now() + 3600_000);
+    await ctx.answerCallbackQuery();
+    await ctx.reply(`Пришлите новый текст для «${TEMPLATES.find(t => t.key === ctx.match[1])!.label}» следующим сообщением.`, { reply_markup: { force_reply: true } });
+  });
+  bot.callbackQuery('as:tplh', async ctx => {
+    if (!await canManage(ctx.from.id)) return ctx.answerCallbackQuery();
+    if (await store.get('tpl:handoff:off', now())) await store.del('tpl:handoff:off');
+    else await store.set('tpl:handoff:off', 1, now() + 10 * 365 * DAY_MS);
+    const c = await templatesCard();
+    await ctx.editMessageText(c.text, { parse_mode: 'HTML', reply_markup: c.kb }).catch(() => {});
+    return ctx.answerCallbackQuery({ text: 'Готово' });
+  });
+
   // «✏️ Править»: Алия пишет свой вариант следующим сообщением (или ответом на карточку), бот отправляет его клиенту
   const EDIT_TTL = 2 * 3600_000;
   bot.callbackQuery(/^as:edit:(\w+)$/, async ctx => {
@@ -388,6 +458,14 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
 
   bot.chatType('private').on('message:text', async (ctx, next) => {
     if (!assistant || ctx.msg.text.startsWith('/')) return next();
+    const tplKey = await store.get<string>(`tpl:editing:${ctx.from.id}`, now());
+    if (tplKey) {
+      await store.del(`tpl:editing:${ctx.from.id}`);
+      const text = ctx.msg.text.trim();
+      if (text === '-') await store.del(`tpl:${tplKey}`);
+      else await store.set(`tpl:${tplKey}`, text.slice(0, 2000), now() + 10 * 365 * DAY_MS);
+      return ctx.reply(text === '-' ? 'Вернула текст по умолчанию ✅' : 'Заготовка сохранена ✅');
+    }
     const chatId = ctx.chat.id;
     const replyTo = ctx.msg.reply_to_message?.message_id;
     const id = (replyTo && await store.get<string>(`as:card:${chatId}:${replyTo}`, now())) || await store.get<string>(`as:editing:${chatId}`, now());
@@ -827,6 +905,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     }
     await proposeLessons().catch(err => log('Обучение: ошибка', (err as Error).message));
     await learnFromHistory().catch(err => log('Обучение: ошибка', (err as Error).message));
+    await orders.ensureCrmMenu().catch(err => log('CRM: кнопка', (err as Error).message));
     try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();

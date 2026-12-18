@@ -197,3 +197,75 @@ test('иконка приложения: аватарка Instagram, иначе 
   const { avatarUrl, ...plain } = deps;
   assert.equal((await icon('/crm/icon-192.png', { ...plain, store: new MemoryStore() }))!.headers.get('content-type'), 'image/png');
 });
+
+test('CRM: кнопка в Telegram, вход по подписи Telegram без ссылок и кодов', async () => {
+  const { handleCrm, verifyInitData } = await import('../src/orders/crm.ts');
+  const { createHmac } = await import('node:crypto');
+  const TOKEN = '123:abc', NOW = 1_700_000_000_000;
+  const sign = (userId: number, authSec = NOW / 1000) => {
+    const p = new URLSearchParams({ auth_date: String(authSec), query_id: 'q', user: JSON.stringify({ id: userId, first_name: 'A' }) });
+    const check = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+    const secret = createHmac('sha256', 'WebAppData').update(TOKEN).digest();
+    p.set('hash', createHmac('sha256', secret).update(check).digest('hex'));
+    return p.toString();
+  };
+  assert.deepEqual(await verifyInitData(sign(5), TOKEN, NOW), { id: 5 });
+  assert.equal(await verifyInitData(sign(5), 'other', NOW), null, 'чужая подпись');
+  assert.equal(await verifyInitData(sign(5).replace('id%22%3A5', 'id%22%3A6'), TOKEN, NOW), null, 'подмена пользователя');
+  assert.equal(await verifyInitData(sign(5, NOW / 1000 - 2 * 86400), TOKEN, NOW), null, 'старые данные');
+
+  const t = shop();
+  await t.connect({ can_reply: true });
+  const crm = (path: string, init: RequestInit = {}) => handleCrm(new Request('https://w.dev' + path, init), new URL('https://w.dev' + path),
+    { store: t.store, now: () => NOW, botToken: TOKEN, actions: t.orders });
+  assert.match(await (await crm('/crm/tg'))!.text(), /telegram-web-app\.js/);
+  assert.equal((await crm('/crm/tg', { method: 'POST', body: sign(CLIENT) }))!.status, 403, 'клиенту нельзя');
+  const ok = await crm('/crm/tg', { method: 'POST', body: sign(t.OWNER) });
+  assert.equal(ok!.status, 200);
+  const cookie = ok!.headers.get('set-cookie')!.match(/crm=(\w+)/)![1];
+  assert.match(await (await crm('/crm', { headers: { cookie: `crm=${cookie}` } }))!.text(), /Сделать сейчас/);
+
+  // Кнопка «CRM» появляется у Алии сама, один раз
+  await t.store.set('crm:origin', 'https://w.dev', 2e12);
+  t.clear();
+  await t.tick(60_000);
+  await t.tick(60_000);
+  assert.equal(t.calls.filter(c => c.method === 'setChatMenuButton').length, 1);
+  assert.ok(t.did('setChatMenuButton', p => p.chat_id === t.OWNER_CHAT && p.menu_button.web_app.url === 'https://w.dev/crm/tg'));
+});
+
+test('CRM: перенос заказов из переписок Instagram с пометкой «проверить»', async () => {
+  const { handleCrm } = await import('../src/orders/crm.ts');
+  const t = shop();
+  await t.connect({ can_reply: true });
+  await t.pm(CLIENT, 'https://www.zara.com/th/en/coat.html S, 1490 бат');
+  await t.cb(CLIENT, 'ord:submit'); // заказ №1 из бота
+  const NOW = 1_700_000_000_000;
+  const crm = (path: string, init: RequestInit = {}) => handleCrm(new Request('https://w.dev' + path, init), new URL('https://w.dev' + path),
+    { store: t.store, now: () => NOW, botToken: 'x', actions: t.orders });
+  await t.store.set('crm:s:' + 'a'.repeat(36), { via: 'test' }, 2e12);
+  const headers = { cookie: `crm=${'a'.repeat(36)}` };
+  const file = JSON.stringify({ orders: [
+    { source: 'ig', igChat: 'inbox/anna_1', userId: -11, name: 'Анна', items: [{ url: 'https://www.uniqlo.com/th/x', note: 'брюки M' }], status: 'shipped', rub: 5800, track: '1234567890', createdAt: NOW - 90 * 864e5, check: ['сумма найдена в переписке, проверьте'] },
+    { source: 'ig', igChat: 'inbox/olga_2', userId: -12, name: 'Ольга', items: [{ note: 'пуховик' }], status: 'paid', rub: null, createdAt: NOW - 3 * 864e5, check: ['выкуплен ли и отправлен?', 'сумма не найдена'] },
+  ] });
+  const upload = () => { const f = new FormData(); f.set('file', new Blob([file], { type: 'application/json' }), 'orders.json'); return crm('/crm/import', { method: 'POST', body: f, headers }); };
+  assert.match(await (await upload())!.text(), /Перенесено: <b>2<\/b>/);
+  assert.match(await (await upload())!.text(), /Перенесено: <b>0<\/b>, уже были: 2/, 'повторно не задваивает');
+  assert.ok(t.did('sendMessage', p => p.chat_id === t.OWNER_CHAT && /перенесено 2 заказов[\s\S]*⚠️ Проверить/.test(p.text)));
+
+  const list = await (await crm('/crm/orders?status=check', { headers }))!.text();
+  assert.match(list, /⚠️ Проверить 2/);
+  assert.match(list, /Анна · Instagram/);
+  assert.match(await (await crm('/crm/o/2', { headers }))!.text(), /нужна проверка[\s\S]*сумма найдена в переписке/);
+
+  t.clear();
+  const post = (path: string, body: string) => crm(path, { method: 'POST', headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' }, body });
+  await post('/crm/o/2', 'action=verify');
+  await post('/crm/o/3', 'action=notorder');
+  assert.ok(!t.calls.some(c => c.method === 'sendMessage'), 'клиентам из Instagram в Telegram не пишем');
+  assert.doesNotMatch(await (await crm('/crm/orders?status=all', { headers }))!.text(), /⚠️ Проверить/);
+  assert.match(await (await crm('/crm/o/3', { headers }))!.text(), /отменён/);
+  // Шаги заказа из Instagram тоже не пишут клиенту в Telegram
+  assert.equal(await t.orders.run(3, 'bought'), 'Заказ уже отменён.');
+});
