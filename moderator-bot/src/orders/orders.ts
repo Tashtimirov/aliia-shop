@@ -20,6 +20,8 @@ export interface Order {
   source?: 'ig';
   /** Что в перенесённом заказе нужно проверить Алие; пусто — проверено */
   check?: string[];
+  /** Доход Алии с заказа в батах, если известен точно (из её таблицы); иначе считается по сумме */
+  incomeThb?: number;
 }
 interface Awaiting { kind: 'price' | 'track'; id: number }
 

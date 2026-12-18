@@ -123,6 +123,7 @@ async function allOrders(d: CrmDeps): Promise<Order[]> {
 
 /** Доход Алии с заказа в батах: что заплатил клиент (по реальному курсу) минус цена товаров */
 export function income(o: Order, d: Pick<CrmDeps, 'pricing' | 'realRate'>): number {
+  if (typeof o.incomeThb === 'number') return o.incomeThb;
   if (!o.rub) return 0;
   const p = d.pricing ?? DEFAULT_PRICING, rate = d.realRate ?? 2.7;
   const goods = o.thb ?? o.rub / (p.thbRub * (1 + p.commissionPct / 100));
@@ -341,7 +342,11 @@ export async function avatar(d: CrmDeps): Promise<Avatar | null> {
   return got;
 }
 
-export interface ImportOrder extends Omit<Order, 'id' | 'rub' | 'track'> { igChat?: string; rub?: number | null; track?: string | null }
+export interface ImportOrder extends Omit<Order, 'id' | 'rub' | 'track'> {
+  igChat?: string; rub?: number | null; track?: string | null;
+  /** Откуда заказ, если не из директа Instagram: 'tg', 'whatsapp', 'vk'… (из таблицы Алии) */
+  channel?: string;
+}
 
 /** Перенос заказов из переписок: каждый получает свой номер, повторный перенос того же заказа пропускается */
 export async function importOrders(d: CrmDeps, list: ImportOrder[]) {
@@ -356,7 +361,10 @@ export async function importOrders(d: CrmDeps, list: ImportOrder[]) {
       id: ++seq, userId: Number(x.userId) || -1, name: String(x.name ?? 'Клиент из Instagram').slice(0, 80), status: x.status,
       items: (Array.isArray(x.items) ? x.items : []).slice(0, 10).map(i => ({ url: typeof i.url === 'string' && /^https?:\/\//.test(i.url) ? i.url.slice(0, 500) : undefined, note: typeof i.note === 'string' ? i.note.slice(0, 300) : undefined })),
       rub: typeof x.rub === 'number' && x.rub > 0 ? x.rub : undefined, track: typeof x.track === 'string' ? x.track.slice(0, 40) : undefined,
-      createdAt: x.createdAt, source: 'ig', check: Array.isArray(x.check) ? x.check.map(String).slice(0, 6) : ['перенесено из переписки'],
+      createdAt: x.createdAt, source: !x.channel || x.channel === 'ig' ? 'ig' : undefined,
+      check: Array.isArray(x.check) ? x.check.map(String).slice(0, 6) : ['перенесено из переписки'],
+      ...(typeof x.incomeThb === 'number' && x.incomeThb >= 0 ? { incomeThb: x.incomeThb } : {}),
+      ...(typeof x.note === 'string' && x.note ? { note: x.note.slice(0, 500) } : {}),
       history: [{ at: x.createdAt, status: x.status }],
     };
     if (!o.items.length) o.items = [{ note: 'товар из переписки' }];

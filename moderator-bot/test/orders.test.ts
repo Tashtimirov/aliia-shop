@@ -319,3 +319,17 @@ test('зашифрованный перенос: открытый ключ во�
   assert.equal(msgs.length, 1);
   assert.equal(await runSealedImport(store as any, 4000, undefined, ''), null);
 });
+
+test('перенос из таблицы Алии: доход из таблицы, канал, без пометки проверки', async () => {
+  const { MemoryStore } = await import('../src/store.ts');
+  const { importOrders, income } = await import('../src/orders/crm.ts');
+  const store = new MemoryStore();
+  const r = await importOrders({ store, now: () => 1000 } as any, [
+    { userId: -1, igChat: 'tbl:2026-12-01:1', name: 'Анна', status: 'shipped', createdAt: 5, items: [{ note: 'Костюм 3XL' }], incomeThb: 1730, channel: 'tg', note: 'Из таблицы Алии · Тг', check: [] } as any,
+  ]);
+  assert.deepEqual(r, { added: 1, skipped: 0, check: 0 });
+  const o = await store.get<any>('ord:1', 1000);
+  assert.equal(o.source, undefined);
+  assert.equal(o.note, 'Из таблицы Алии · Тг');
+  assert.equal(income(o, {}), 1730);
+});
