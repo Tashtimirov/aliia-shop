@@ -333,3 +333,21 @@ test('перенос из таблицы Алии: доход из таблиц�
   assert.equal(o.note, 'Из таблицы Алии · Тг');
   assert.equal(income(o, {}), 1730);
 });
+
+test('перенос 450 заказов укладывается в лимит D1 и чинит прерванный перенос', async () => {
+  const { MemoryStore } = await import('../src/store.ts');
+  const { importOrders } = await import('../src/orders/crm.ts');
+  const store = new MemoryStore();
+  const list = Array.from({ length: 450 }, (_, i) => ({ userId: -1, igChat: `tbl:${i}`, name: `К${i}`, status: 'shipped', createdAt: 1000 + i, items: [], check: [] }));
+  // Как 18.12: первые заказы записались, а счётчик ord:seq — нет
+  for (let i = 0; i < 3; i++) { await store.set(`ord:${i + 1}`, { id: i + 1, createdAt: 1000 + i }, 1e12); await store.set(`ord:imp:tbl:${i}:${1000 + i}`, i + 1, 1e12); }
+  let calls = 0;
+  const counted = new Proxy(store, { get(t, p) { const v = (t as any)[p]; return typeof v === 'function' ? (...a: any[]) => { calls++; return v.apply(t, a); } : v; } });
+  const r = await importOrders({ store: counted, now: () => 5000 } as any, list as any);
+  assert.deepEqual(r, { added: 450, skipped: 0, check: 0 });
+  assert.ok(calls <= 6, `запросов к базе: ${calls}`);
+  assert.equal(await store.get('ord:seq', 5000), 450);
+  assert.equal((await store.get<any>('ord:450', 5000)).name, 'К449');
+  const again = await importOrders({ store, now: () => 6000 } as any, list as any);
+  assert.deepEqual(again, { added: 0, skipped: 450, check: 0 });
+});

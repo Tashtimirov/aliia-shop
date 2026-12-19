@@ -43,11 +43,14 @@ export async function openSealed(store: GuardStore, now: number, sealed: string)
 export async function runSealedImport(store: GuardStore, now: number, notify?: (text: string) => Promise<unknown>, sealed = SEALED) {
   if (!sealed) return null;
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sealed)));
-  const flag = `crm:sealed:${[...digest.slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('')}`;
+  const flag = `crm:sealed2:${[...digest.slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('')}`;
   if (await store.get(flag, now)) return null;
-  await store.set(flag, 1, now + LONG); // и при ошибке не пытаться каждую минуту
+  // Не чаще раза в час при ошибке; после удачного переноса — больше никогда
+  if (await store.get(`${flag}:try`, now)) return null;
+  await store.set(`${flag}:try`, 1, now + 3600_000);
   const data = JSON.parse(await openSealed(store, now, sealed)) as { orders?: ImportOrder[] };
   const r = await importOrders({ store, now: () => now } as CrmDeps, data.orders ?? []);
+  await store.set(flag, 1, now + LONG);
   if (r.added && notify) await notify(`📥 В CRM перенесено ${r.added} заказов из ваших переписок в Instagram. ${r.check} из них с пометкой ⚠️: сумма, статус или товары найдены автоматически и требуют проверки. Откройте CRM → Заказы → «⚠️ Проверить».`).catch(() => 0);
   return r;
 }

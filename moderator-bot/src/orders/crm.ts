@@ -348,15 +348,29 @@ export interface ImportOrder extends Omit<Order, 'id' | 'rub' | 'track'> {
   channel?: string;
 }
 
-/** Перенос заказов из переписок: каждый получает свой номер, повторный перенос того же заказа пропускается */
+/**
+ * Перенос заказов (из переписок или таблицы Алии): каждый получает свой номер, повторный перенос того же заказа пропускается.
+ * Всё читается и пишется пакетами: на бесплатном тарифе D1 даёт воркеру не больше 50 запросов за вызов.
+ */
 export async function importOrders(d: CrmDeps, list: ImportOrder[]) {
   const now = d.now();
-  let seq = (await d.store.get<number>('ord:seq', now)) ?? 0, added = 0, skipped = 0, check = 0;
   const STATUSES = Object.keys(STATUS_TITLES);
-  for (const x of list.slice(0, 2000)) {
-    if (!x || typeof x.createdAt !== 'number' || !STATUSES.includes(x.status)) { skipped++; continue; }
-    const key = `ord:imp:${String(x.igChat ?? x.userId).slice(0, 120)}:${x.createdAt}`;
-    if (await d.store.get(key, now)) { skipped++; continue; }
+  const valid = list.slice(0, 2000).filter(x => x && typeof x.createdAt === 'number' && STATUSES.includes(x.status));
+  let skipped = list.length - valid.length, added = 0, check = 0;
+  const keyOf = (x: ImportOrder) => `ord:imp:${String(x.igChat ?? x.userId).slice(0, 120)}:${x.createdAt}`;
+  let seq = (await d.store.get<number>('ord:seq', now)) ?? 0;
+  const known = await d.store.getMany<number>(valid.map(keyOf), now);
+  // Заказ уже перенесён, только если его номер входит в счётчик и под ним тот же заказ (после прерванного переноса это не так)
+  const ids = [...new Set([...known.values()].filter(id => typeof id === 'number' && id <= seq))];
+  const existing = await d.store.getMany<Order>(ids.map(id => `ord:${id}`), now);
+  const writes: [string, unknown][] = [];
+  const seen = new Set<string>();
+  for (const x of valid) {
+    const key = keyOf(x);
+    const id = known.get(key);
+    const old = id !== undefined ? existing.get(`ord:${id}`) : undefined;
+    if (seen.has(key) || (old && old.createdAt === x.createdAt)) { skipped++; continue; }
+    seen.add(key);
     const o: Order = {
       id: ++seq, userId: Number(x.userId) || -1, name: String(x.name ?? 'Клиент из Instagram').slice(0, 80), status: x.status,
       items: (Array.isArray(x.items) ? x.items : []).slice(0, 10).map(i => ({ url: typeof i.url === 'string' && /^https?:\/\//.test(i.url) ? i.url.slice(0, 500) : undefined, note: typeof i.note === 'string' ? i.note.slice(0, 300) : undefined })),
@@ -368,11 +382,13 @@ export async function importOrders(d: CrmDeps, list: ImportOrder[]) {
       history: [{ at: x.createdAt, status: x.status }],
     };
     if (!o.items.length) o.items = [{ note: 'товар из переписки' }];
-    await d.store.set(`ord:${o.id}`, o, now + 400 * DAY);
-    await d.store.set(key, o.id, now + 400 * DAY);
+    writes.push([`ord:${o.id}`, o], [key, o.id]);
     added++; if (o.check?.length) check++;
   }
-  await d.store.set('ord:seq', seq, now + 3650 * DAY);
+  if (writes.length) {
+    await d.store.setMany(writes, now + 400 * DAY);
+    await d.store.set('ord:seq', seq, now + 3650 * DAY);
+  }
   return { added, skipped, check };
 }
 

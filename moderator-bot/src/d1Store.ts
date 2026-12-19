@@ -52,6 +52,13 @@ export class D1Store implements GuardStore {
     }
     return out;
   }
+  async setMany(entries: [string, unknown][], expiresAt: number) {
+    await this.init();
+    for (let i = 0; i < entries.length; i += 500) {
+      await this.db.batch(entries.slice(i, i + 500).map(([k, v]) =>
+        this.db.prepare('INSERT OR REPLACE INTO kv (k, v, exp) VALUES (?, ?, ?)').bind(k, JSON.stringify(v), expiresAt)));
+    }
+  }
   async del(key: string) {
     await this.init();
     await this.db.prepare('DELETE FROM kv WHERE k = ?').bind(key).run();
