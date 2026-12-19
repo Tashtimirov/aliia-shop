@@ -1125,6 +1125,8 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
   let lastCleanup = 0;
   /** Отложенные задачи: вызывать раз в несколько секунд (локально) или раз в минуту (Cloudflare cron) */
   async function runJobs() {
+    // Первым делом: на бесплатном тарифе у воркера 50 запросов к базе за вызов
+    await runSealedImport(store, now(), t => orders.actions.notifyAdmins(t)).then(r => r && log('CRM: перенос заказов', r)).catch(err => log('CRM: перенос заказов не удался', (err as Error).message));
     for (const job of await store.takeDueJobs(now())) {
       const d = job.data as { chatId: number; userId?: number; messageId?: number };
       try {
@@ -1137,7 +1139,6 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await proposeLessons().catch(err => log('Обучение: ошибка', (err as Error).message));
     await learnFromHistory().catch(err => log('Обучение: ошибка', (err as Error).message));
     await orders.ensureCrmMenu().catch(err => log('CRM: кнопка', (err as Error).message));
-    await runSealedImport(store, now(), t => orders.actions.notifyAdmins(t)).then(r => r && log('CRM: перенос заказов', r)).catch(err => log('CRM: перенос заказов не удался', (err as Error).message));
     try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();
