@@ -12,6 +12,7 @@ import { DEFAULT_PRICING, findThb, fmtThb, priceRub } from './orders/pricing.ts'
 import { createContent } from './content/content.ts';
 import { claudeReview, type Review } from './content/review.ts';
 import { claudePlan, type Plan } from './content/plan.ts';
+import { claudeDigest, createTrends, type Digest } from './content/trends.ts';
 import { sendImage, fetchHistory, fetchMedia, fetchRecentPairs, fetchProfile, replyToComment, sendText as sendInstagram, type IgComment, type IgMessage } from './instagram.ts';
 
 export interface Deps {
@@ -27,6 +28,8 @@ export interface Deps {
   review?: Review;
   /** Контент-план на неделю (в тестах подменяется). По умолчанию Claude */
   plan?: Plan;
+  /** Подборка трендов недели (в тестах подменяется). По умолчанию Claude */
+  digest?: Digest;
   /** fetch для запросов к Instagram (в тестах подменяется) */
   fetch?: typeof fetch;
 }
@@ -427,6 +430,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     if (!assistant || msg.chat.type !== 'private') return;
     const from = msg.from!;
     const name = esc([from.first_name, from.last_name].filter(Boolean).join(' ') || 'клиент');
+    await trends.noteMessage(msg.text ?? msg.caption ?? '').catch(err => log('Тренды: счётчик', (err as Error).message));
     await assist({
       target: { kind: 'tg', connId, chatId: msg.chat.id }, text: msg.text ?? msg.caption ?? '', firstName: from.first_name,
       whoHtml: `<a href="tg://user?id=${from.id}">${name}</a> (Telegram)`, canAutoSend: !!biz.canReply, ownerChatId: biz.ownerChatId,
@@ -452,6 +456,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
       if (!text.trim()) continue; // вложения без текста оставляем Алие
       if (await store.get(`ig:mid:${m.mid}`, now())) continue; // Meta может прислать одно событие дважды
       await store.set(`ig:mid:${m.mid}`, 1, now() + DAY_MS);
+      if (!m.story) await trends.noteMessage(m.text).catch(err => log('Тренды: счётчик', (err as Error).message));
       if (owner === null) { log('Instagram: не знаю чат Алии для черновиков (подключите бота в Telegram Business)'); continue; }
       // Переписка из Instagram, включая сообщения Алии до включения помощника, и имя клиента
       let context: Turn[] | undefined;
@@ -997,6 +1002,10 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     review, reviewTo: config.contentReviewTo,
     plan: deps.plan ?? (config.anthropicApiKey ? claudePlan({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined), trustedIds: config.trustedIds });
 
+  // Подборка недели «тренды и что выгодно привезти» (src/content/trends.ts): заказы, темы из лички, записанные цены
+  const trends = createTrends({ bot, store, now, log, pricing: config.orderPricing, to: config.trendsTo, trustedIds: config.trustedIds, ownerChat,
+    digest: deps.digest ?? (config.anthropicApiKey ? claudeDigest({ apiKey: config.anthropicApiKey, model: config.assistantModel }) : undefined) });
+
   // Заказы: клиент присылает ссылки или скриншоты, Алия ведёт заказ кнопками (src/orders/)
   const orders = registerOrders({
     bot, store, now, log, ownerChat, canManage, pricing: config.orderPricing, paymentDetails: config.paymentDetails, fetch: deps.fetch,
@@ -1140,6 +1149,7 @@ export function createBot(deps: Deps, botConfig?: BotConfig<Context>) {
     await learnFromHistory().catch(err => log('Обучение: ошибка', (err as Error).message));
     await orders.ensureCrmMenu().catch(err => log('CRM: кнопка', (err as Error).message));
     try { await content.sync(); } catch (err) { log('Ошибка сбора публикаций', (err as Error).message); }
+    try { await trends.run(); } catch (err) { log('Тренды: ошибка', (err as Error).message); }
     if (now() - lastCleanup > 10 * 60_000) {
       lastCleanup = now();
       await store.cleanup(now());
